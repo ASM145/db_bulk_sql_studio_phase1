@@ -252,7 +252,7 @@ def build_global_stylesheet():
             selection-color: {SURFACE};
         }}
         QTextEdit#sqlRefCodeView, QTextEdit#sqlEditorInput, QTextEdit#sqlHistoryCodeView,
-        QTextEdit#individualSqlOutput, QTextEdit#bulkSqlOutput {{
+        QTextEdit#individualSqlOutput, QTextEdit#bulkSqlOutput, QTextEdit#verificationSqlOutput {{
             background: {CODE_BG}; color: {CODE_TEXT}; border: 1px solid {CODE_BORDER};
             border-radius: 6px; padding: 12px; selection-background-color: {PRIMARY};
             selection-color: {SURFACE}; font-family: {MONO_FONT_FAMILY};

@@ -16,6 +16,7 @@ class TargetTableMapping:
     key_columns: list[str] = field(default_factory=list)
     value_sources: dict[str, str] = field(default_factory=dict)
     sql_expressions: dict[str, str] = field(default_factory=dict)
+    transformations: dict[str, str] = field(default_factory=dict)
     insert_column_map: dict[str, str] = field(default_factory=dict)
     standard_column_map: dict[str, str] = field(default_factory=dict)
     insert_mapping_active: bool = False

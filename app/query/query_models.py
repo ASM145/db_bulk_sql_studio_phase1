@@ -14,10 +14,13 @@ class QueryTarget:
     sql_expressions: dict[str, str] = field(default_factory=dict)
     insert_mode: str = "VALUES"
     insert_select_sql: str = ""
+    unique_constraints: list[list[str]] = field(default_factory=list)
+    constraint_metadata_known: bool | None = None
+    transformations: dict[str, str] = field(default_factory=dict)
 
     @property
     def target_key(self) -> str:
-        return f"{self.schema}.{self.table}"
+        return f"{self.schema}.{self.table}" if self.schema else self.table
 
 
 @dataclass

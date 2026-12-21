@@ -3,6 +3,8 @@ from __future__ import annotations
 import re
 
 from app.dialects import DatabaseDialect, PostgreSQLDialect, get_dialect
+from app.query.sql_parser import parse_expression, parse_select
+from app.query.transformations import transform_rows
 
 _DEFAULT_DIALECT = PostgreSQLDialect()
 
@@ -45,26 +47,36 @@ class SqlGenerator:
         else:
             self.dialect = dialect
 
-    def generate(self, operation: str, target, rows: list[dict], key_columns: list[str] | None = None):
+    def generate(self, operation: str, target, rows: list[dict], key_columns: list[str] | None = None, *, include_preview=True):
         operation = operation.upper()
         key_columns = key_columns or []
+        if not (operation == "INSERT" and getattr(target, "insert_mode", "VALUES") == "SELECT"):
+            rows = transform_rows(target, rows)
         qualified = self.dialect.quote_qualified_identifier(target.schema, target.table)
         columns = target.columns
         column_map = target.column_map
 
         if operation == "UPDATE":
-            return self._update(qualified, columns, column_map, rows, key_columns, target)
+            return self._update(qualified, columns, column_map, rows, key_columns, target, include_preview)
         if operation == "INSERT":
             return self._insert(qualified, columns, column_map, rows, target)
         if operation == "DELETE":
-            return self._delete(qualified, columns, column_map, rows, key_columns)
+            return self._delete(qualified, columns, column_map, rows, key_columns, include_preview)
         if operation == "UPSERT":
             return self._upsert(qualified, columns, column_map, rows, key_columns, target)
         if operation == "SELECT":
             return self._select(qualified, columns, column_map, rows, key_columns)
         raise ValueError(f"Unsupported SQL operation: {operation}")
 
-    def _update(self, qualified, columns, column_map, rows, key_columns, target=None):
+    def verification_sql(self, target, rows, key_columns):
+        if not key_columns:
+            return ""
+        rows = transform_rows(target, rows)
+        qualified = self.dialect.quote_qualified_identifier(target.schema, target.table)
+        columns = {c["column_name"]: c for c in target.columns}
+        return self.dialect.generate_select_bulk(qualified, columns, target.column_map, rows, key_columns)
+
+    def _update(self, qualified, columns, column_map, rows, key_columns, target=None, include_preview=True):
         if not key_columns:
             raise ValueError("UPDATE requires at least one primary key column.")
 
@@ -91,7 +103,7 @@ class SqlGenerator:
                 if excel_col not in row and source not in ("EXPRESSION", "NULL"):
                     continue
                 if source == "EXPRESSION":
-                    value = validate_sql_expression((target.sql_expressions or {}).get(db_col, ""))
+                    value = validate_sql_expression((target.sql_expressions or {}).get(db_col, ""), self.dialect)
                 elif source == "NULL":
                     value = "NULL"
                 else:
@@ -129,20 +141,21 @@ class SqlGenerator:
             value_rows.append(values)
 
         bulk = self.dialect.generate_update_bulk(qualified, bulk_value_columns, key_columns, value_rows)
-        if bulk:
+        if bulk and include_preview:
             preview = self.dialect.generate_select_bulk(qualified, column_by_name, column_map, rows, key_columns)
             if preview:
                 bulk = f"-- Verification SELECT preview (same WHERE condition)\n{preview}\n\n{bulk}"
         return "\n".join(individual), bulk
 
-    def _prepare_insert_rows(self, columns, column_map, rows, target=None):
+    def _prepare_insert_rows(self, columns, column_map, rows, target=None, identity_keys=()):
         column_by_name = {c["column_name"]: c for c in columns}
         writable = [
             c["column_name"] for c in columns
             if (c["column_name"] in column_map
                 or (self.dialect.capabilities.supports_sequences and self.dialect.is_sequence_backed(c))
-                or (target and (target.value_sources or {}).get(c["column_name"]) in ("EXPRESSION", "NULL")))
-            and not self.dialect.is_identity_or_generated(c)
+                or (target and getattr(target, "insert_mode", "VALUES") != "SELECT" and (target.value_sources or {}).get(c["column_name"]) in ("EXPRESSION", "NULL")))
+            and (not self.dialect.is_identity_or_generated(c)
+                 or (c["column_name"] in identity_keys and str(c.get("is_generated", "NEVER")).upper() in ("NEVER", "NO", "FALSE", "0")))
         ]
         if not writable:
             raise ValueError("INSERT requires at least one mapped writable column.")
@@ -159,10 +172,10 @@ class SqlGenerator:
             if not select_columns:
                 raise ValueError("INSERT INTO SELECT needs at least one non-sequence target column.")
             sql = (target.insert_select_sql or "").strip()
-            validate_sql_expression(sql)
+            validate_sql_expression(sql, self.dialect, allow_select=True)
             if sql.endswith(";"):
                 sql = sql[:-1].rstrip()
-            expressions = _top_level_select_count(sql)
+            expressions = _top_level_select_count(sql, self.dialect)
             if expressions != len(select_columns):
                 raise ValueError(
                     f"INSERT INTO SELECT has {expressions} top-level SELECT expression(s), "
@@ -186,7 +199,7 @@ class SqlGenerator:
                     continue
                 if source == "EXPRESSION":
                     names.append(db_col)
-                    vals.append(validate_sql_expression((target.sql_expressions or {}).get(db_col, "")))
+                    vals.append(validate_sql_expression((target.sql_expressions or {}).get(db_col, ""), self.dialect))
                     continue
                 if source == "NULL":
                     names.append(db_col)
@@ -210,7 +223,7 @@ class SqlGenerator:
                     if self.dialect.capabilities.supports_sequences and self.dialect.is_sequence_backed(column):
                         value = column["column_default"].strip()
                     elif source == "EXPRESSION":
-                        value = validate_sql_expression((target.sql_expressions or {}).get(db_col, ""))
+                        value = validate_sql_expression((target.sql_expressions or {}).get(db_col, ""), self.dialect)
                     elif source == "NULL":
                         value = "NULL"
                     else:
@@ -233,7 +246,16 @@ class SqlGenerator:
             raise ValueError(self.dialect.unsupported_reason("UPSERT") or f"UPSERT is not supported for {self.dialect.display_name}.")
         if not key_columns:
             raise ValueError("UPSERT requires at least one key column.")
-        column_by_name, writable = self._prepare_insert_rows(columns, column_map, rows, target)
+        identity_keys = []
+        for column in columns:
+            if column["column_name"] not in key_columns or not self.dialect.is_identity_or_generated(column):
+                continue
+            if str(column.get("is_generated", "NEVER")).upper() not in ("NEVER", "NO", "FALSE", "0"):
+                raise ValueError(f"UPSERT conflict key '{column['column_name']}' is generated and cannot be supplied explicitly.")
+            if self.dialect.engine_id not in ("sqlite", "mysql", "mariadb"):
+                raise ValueError(f"UPSERT conflict key '{column['column_name']}' is identity-backed; explicit identity insertion is not supported for {self.dialect.display_name}.")
+            identity_keys.append(column["column_name"])
+        column_by_name, writable = self._prepare_insert_rows(columns, column_map, rows, target, identity_keys)
         source_map = getattr(target, "value_sources", {}) or {}
         bulk_rows = []
         for row in rows:
@@ -242,7 +264,7 @@ class SqlGenerator:
                 column = column_by_name[db_col]
                 source = source_map.get(db_col, "EXCEL") if target else "EXCEL"
                 if source == "EXPRESSION":
-                    value = validate_sql_expression((target.sql_expressions or {}).get(db_col, ""))
+                    value = validate_sql_expression((target.sql_expressions or {}).get(db_col, ""), self.dialect)
                 elif source == "NULL":
                     value = "NULL"
                 else:
@@ -257,7 +279,7 @@ class SqlGenerator:
             bulk_rows.append(values)
         return self.dialect.generate_upsert(qualified, writable, key_columns, bulk_rows)
 
-    def _delete(self, qualified, columns, column_map, rows, key_columns):
+    def _delete(self, qualified, columns, column_map, rows, key_columns, include_preview=True):
         if not key_columns:
             raise ValueError("DELETE requires at least one key column.")
         column_by_name = {c["column_name"]: c for c in columns}
@@ -271,8 +293,8 @@ class SqlGenerator:
                     raise ValueError(f"Row {index}: DELETE key value cannot be NULL.")
         individual = self.dialect.generate_delete_individual(qualified, column_by_name, column_map, rows, key_columns)
         bulk_delete = self.dialect.generate_delete_bulk(qualified, column_by_name, column_map, rows, key_columns)
-        preview = self.dialect.generate_select_bulk(qualified, column_by_name, column_map, rows, key_columns)
-        bulk = f"-- Verification SELECT preview (same WHERE condition)\n{preview}\n\n{bulk_delete}" if bulk_delete else ""
+        preview = self.dialect.generate_select_bulk(qualified, column_by_name, column_map, rows, key_columns) if include_preview else ""
+        bulk = f"-- Verification SELECT preview (same WHERE condition)\n{preview}\n\n{bulk_delete}" if bulk_delete and preview else bulk_delete
         return "\n".join(individual), bulk
 
     def _select(self, qualified, columns, column_map, rows, key_columns):
@@ -291,13 +313,15 @@ class SqlGenerator:
         return "\n".join(individual), bulk
 
 
-def validate_sql_expression(expression):
-    """Local-only sanity checks. This function never contacts or executes SQL."""
+def validate_sql_expression(expression, dialect=None, *, allow_select=False):
+    """Local-only syntax and safety checks. This function never contacts or executes SQL."""
     value = (expression or "").strip()
     if not value:
         raise ValueError("SQL expression is empty.")
+    engine = getattr(dialect, "engine_id", dialect) or "postgresql"
     depth = 0
     quote = None
+    escape_string = False
     semicolons = []
     i = 0
     while i < len(value):
@@ -308,17 +332,20 @@ def validate_sql_expression(expression):
                     i += 1
                 else:
                     quote = None
-        elif value.startswith("--", i):
-            newline = value.find("\n", i + 2)
-            if newline < 0:
-                break
+                    escape_string = False
+            elif char == "\\" and quote == "'" and (engine in ("mysql", "mariadb") or escape_string) and i + 1 < len(value):
+                i += 1
+        elif value.startswith("--", i) or (char == "#" and engine in ("mysql", "mariadb")):
+            newline = value.find("\n", i + (2 if char == "-" else 1))
+            if newline < 0 or not allow_select:
+                raise ValueError("Line comments are not allowed in value expressions or at the end of INSERT INTO SELECT; remove the comment to protect the generated SQL.")
             i = newline
         elif value.startswith("/*", i):
             end = value.find("*/", i + 2)
             if end < 0:
                 raise ValueError("SQL expression has an unterminated comment.")
             i = end + 1
-        elif char == "$":
+        elif char == "$" and engine in ("postgresql", "redshift"):
             match = re.match(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$", value[i:])
             if match:
                 marker = match.group(0)
@@ -328,8 +355,11 @@ def validate_sql_expression(expression):
                 i = end + len(marker) - 1
         elif char == ";":
             semicolons.append(i)
-        elif char in "'\"":
+        elif char in "'\"" or (char == "`" and engine in ("mysql", "mariadb", "sqlite")):
             quote = char
+            escape_string = char == "'" and engine == "postgresql" and i > 0 and value[i - 1] in "eE"
+        elif char == "[" and engine in ("sqlserver", "sqlite"):
+            quote = "]"
         elif char == "(":
             depth += 1
         elif char == ")":
@@ -341,64 +371,16 @@ def validate_sql_expression(expression):
         raise ValueError("SQL expression has unbalanced quotes or parentheses.")
     if semicolons and (len(semicolons) != 1 or value[semicolons[0] + 1:].strip()):
         raise ValueError("SQL expressions must contain a single expression, not multiple statements.")
-    if value.upper().startswith(("UPDATE ", "INSERT ", "DELETE ", "DROP ", "ALTER ", "CREATE ")):
+    if semicolons and not allow_select:
+        value = value[:semicolons[0]].rstrip()
+    if value.upper().startswith(("UPDATE ", "INSERT ", "DELETE ", "DROP ", "ALTER ", "CREATE ", "TRUNCATE ", "MERGE ")):
         raise ValueError("Provide a value expression or SELECT subquery, not a standalone SQL command.")
+    if allow_select:
+        parse_select(value, dialect)
+    else:
+        parse_expression(value, dialect)
     return value
 
 
-def _top_level_select_count(sql):
-    text = sql.strip()
-    if not text[:6].upper() == "SELECT":
-        raise ValueError("INSERT INTO SELECT mode requires a SELECT statement.")
-    depth = 0
-    bracket_depth = 0
-    quote = None
-    count = 1
-    i = 0
-    while i < len(text):
-        char = text[i]
-        if quote:
-            if char == quote:
-                if i + 1 < len(text) and text[i + 1] == quote:
-                    i += 1
-                else:
-                    quote = None
-        elif text.startswith("--", i):
-            newline = text.find("\n", i + 2)
-            if newline < 0:
-                break
-            i = newline
-        elif text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            if end < 0:
-                raise ValueError("SELECT statement has an unterminated comment.")
-            i = end + 1
-        elif char == "$":
-            match = re.match(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$", text[i:])
-            if match:
-                marker = match.group(0)
-                end = text.find(marker, i + len(marker))
-                if end < 0:
-                    raise ValueError("SELECT statement has an unterminated dollar-quoted string.")
-                i = end + len(marker) - 1
-        elif char in "'\"":
-            quote = char
-        elif char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-        elif char == "[":
-            bracket_depth += 1
-        elif char == "]":
-            bracket_depth -= 1
-        elif char == "," and depth == 0 and bracket_depth == 0:
-            count += 1
-        elif depth == 0 and bracket_depth == 0 and (char.isalpha() or char == "_"):
-            end = i + 1
-            while end < len(text) and (text[end].isalnum() or text[end] in "_$#"):
-                end += 1
-            if text[i:end].upper() == "FROM":
-                return count
-            i = end - 1
-        i += 1
-    raise ValueError("SELECT statement must include a top-level FROM clause.")
+def _top_level_select_count(sql, dialect=None):
+    return parse_select(sql, dialect)

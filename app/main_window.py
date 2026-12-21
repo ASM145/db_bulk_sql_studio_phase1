@@ -1,5 +1,5 @@
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QSettings, QThread
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -7,10 +7,11 @@ from PySide6.QtWidgets import (
     QPushButton, QLabel, QTreeWidget, QTreeWidgetItem,
     QTableWidget, QTableWidgetItem, QGroupBox, QFrame, QSizePolicy,
     QMessageBox, QSplitter, QHeaderView, QTabWidget, QScrollArea,
-    QFileDialog, QAbstractItemView, QInputDialog, QDialog, QTextEdit
+    QFileDialog, QAbstractItemView, QInputDialog, QDialog, QTextEdit, QCheckBox
 )
 
-from app.db_service import DatabaseService, ConnectionSettings
+from app.db_service import ConnectionSettings
+from app.services.metadata_service import MetadataService, LIVE_ENGINES
 from app.dialects import default_registry, get_dialect
 from app.excel_service import ExcelService
 from app.query_builder_tab import QueryBuilderTab
@@ -21,6 +22,7 @@ from app.mapping.mapping_service import MappingService
 from app.services.connection_service import ConnectionPreferences
 from app.sql_reference_tab import SqlReferenceTab
 from app.ui.widgets import SearchableComboBox, SmoothScrollPage
+from app.ui.workers import FileLoadWorker
 
 
 class MainWindow(QMainWindow):
@@ -31,14 +33,21 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("DB Bulk SQL Studio V2.0 — Multi-Database Edition")
         self.resize(1280, 820)
 
-        self.db = DatabaseService()
+        self.db = MetadataService()
         self.excel = ExcelService()
+        self._file_thread = None
+        self._file_worker = None
+        self._preview_thread = None
+        self._preview_worker = None
+        self._pending_preview = None
+        self._initial_preview = None
         self.schema_catalog = SchemaCatalog()
+        self.settings = QSettings("Local", "DB Bulk SQL Studio")
 
         self.query_builder = QueryBuilderTab(self.db, self.excel, self.schema_catalog)
-        self.history = HistoryService(
-            __import__("pathlib").Path.home() / ".db_bulk_sql_studio"
-        )
+        self.history = self.query_builder.history
+        self.history.store_sql = self.settings.value("history/store_sql", False, type=bool)
+        self.history.retention = self.settings.value("history/retention", 200, type=int)
         self.templates = TemplateService(
             __import__("pathlib").Path.home() / ".db_bulk_sql_studio"
         )
@@ -103,8 +112,12 @@ class MainWindow(QMainWindow):
         conn_header = QHBoxLayout()
         conn_header.setContentsMargins(0, 0, 0, 0)
         conn_header.setSpacing(12)
-        conn_title = QLabel("PostgreSQL Connection — Metadata Access")
+        conn_title = QLabel("Live Connection — Metadata Access")
         conn_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #0F172A;")
+        self.live_engine_combo = SearchableComboBox()
+        for engine in LIVE_ENGINES:
+            self.live_engine_combo.addItem(get_dialect(engine).display_name, engine)
+        self.live_engine_combo.currentIndexChanged.connect(self.on_live_engine_changed)
         self.status = QLabel("Not connected")
         self.status.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
@@ -115,6 +128,7 @@ class MainWindow(QMainWindow):
             "border-radius: 6px; padding: 4px 10px; font-size: 12px; font-weight: 600;"
         )
         conn_header.addWidget(conn_title)
+        conn_header.addWidget(self.live_engine_combo)
         conn_header.addStretch(1)
         conn_header.addWidget(self.status)
         conn_outer.addLayout(conn_header)
@@ -131,7 +145,7 @@ class MainWindow(QMainWindow):
         self.port.setMinimumWidth(110)
 
         self.dbname = QLineEdit()
-        self.dbname.setPlaceholderText("Database name")
+        self.dbname.setPlaceholderText("Database name; SQLite: path to an existing .db file")
         self.username = QLineEdit()
         self.username.setPlaceholderText("Username")
         self.password = QLineEdit()
@@ -291,9 +305,28 @@ class MainWindow(QMainWindow):
         root.addWidget(splitter, 1)
         self.load_connection_preferences()
 
+    def on_live_engine_changed(self, *_args):
+        engine = self.live_engine_combo.currentData()
+        if not engine:
+            return
+        dialect = get_dialect(engine)
+        self.port.setValue(dialect.default_port or 1)
+        sqlite = engine == "sqlite"
+        self.port.setSpecialValueText("N/A" if sqlite else "")
+        self.host.setEnabled(not sqlite)
+        self.port.setEnabled(not sqlite)
+        self.username.setEnabled(not sqlite)
+        self.password.setEnabled(not sqlite)
+        self.sslmode.setEnabled(engine not in ("sqlite", "sqlserver"))
+        self.sslmode.setToolTip("SQL Server encryption is configured by the server/driver." if engine == "sqlserver" else "Connection TLS mode")
+        if hasattr(self, "explorer_engine_combo"):
+            index = self.explorer_engine_combo.findData(engine)
+            if index >= 0:
+                self.explorer_engine_combo.setCurrentIndex(index)
+
     def _connection_preference_values(self):
         return {
-            "host": self.host.text(), "port": self.port.value(),
+            "engine_id": self.live_engine_combo.currentData(), "host": self.host.text(), "port": self.port.value(),
             "dbname": self.dbname.text(), "user": self.username.text(),
             "sslmode": self.sslmode.currentText(), "connect_timeout": 8,
         }
@@ -310,6 +343,10 @@ class MainWindow(QMainWindow):
             values = self.connection_preferences.load()
             if not values:
                 return
+            engine = values.get("engine_id", "postgresql")
+            index = self.live_engine_combo.findData(engine)
+            if index >= 0:
+                self.live_engine_combo.setCurrentIndex(index)
             self.host.setText(str(values.get("host", self.host.text())))
             self.port.setValue(int(values.get("port", self.port.value())))
             self.dbname.setText(str(values.get("dbname", self.dbname.text())))
@@ -331,6 +368,7 @@ class MainWindow(QMainWindow):
 
     def connect_database(self):
 
+        engine_id = self.live_engine_combo.currentData()
         settings = ConnectionSettings(
             host=self.host.text(),
             port=self.port.value(),
@@ -338,20 +376,11 @@ class MainWindow(QMainWindow):
             user=self.username.text(),
             password=self.password.text(),
             sslmode=self.sslmode.currentText(),
+            engine_id=engine_id,
         )
 
-        if not all([
-            settings.host.strip(),
-            settings.dbname.strip(),
-            settings.user.strip()
-        ]):
-
-            QMessageBox.warning(
-                self,
-                "Missing details",
-                "Host, database and username are required."
-            )
-
+        if not settings.dbname.strip() or (engine_id != "sqlite" and not all([settings.host.strip(), settings.user.strip()])):
+            QMessageBox.warning(self, "Missing details", "SQLite requires a database file path; other engines require host, database and username.")
             return
 
         self.connect_btn.setEnabled(False)
@@ -363,8 +392,12 @@ class MainWindow(QMainWindow):
         try:
 
             info = self.db.connect(settings)
-            self.query_builder.set_engine("postgresql")
-            idx = self.explorer_engine_combo.findData("postgresql")
+            if self.schema_catalog.tables:
+                self.schema_catalog.clear()
+                self.query_builder.mapping.clear()
+                self.query_builder.target_columns.clear()
+            self.query_builder.set_engine(engine_id)
+            idx = self.explorer_engine_combo.findData(engine_id)
             if idx >= 0:
                 self.explorer_engine_combo.setCurrentIndex(idx)
             schemas = self.db.get_schemas()
@@ -388,7 +421,7 @@ class MainWindow(QMainWindow):
             self.status.setText(
                 f"Connected: {info.get('database_name')} | "
                 f"User: {info.get('database_user')} | "
-                f"PostgreSQL: {info.get('server_version')} | "
+                f"{get_dialect(engine_id).display_name}: {info.get('server_version')} | "
                 f"Visible schemas: {len(schemas)}"
             )
 
@@ -614,6 +647,14 @@ class MainWindow(QMainWindow):
         self.refresh_preview_btn = QPushButton("Refresh preview")
         self.refresh_preview_btn.clicked.connect(self.preview_selected_sheet)
         sheet_row.addWidget(self.refresh_preview_btn)
+        self.csv_encoding_combo = SearchableComboBox()
+        for label, value in (("UTF-8", "utf-8-sig"), ("Windows-1252", "cp1252"), ("Latin-1", "latin-1")):
+            self.csv_encoding_combo.addItem(label, value)
+        self.csv_delimiter_combo = SearchableComboBox()
+        for label, value in (("Auto delimiter", ""), ("Comma", ","), ("Tab", "\t"), ("Semicolon", ";"), ("Pipe", "|")):
+            self.csv_delimiter_combo.addItem(label, value)
+        sheet_row.addWidget(self.csv_encoding_combo)
+        sheet_row.addWidget(self.csv_delimiter_combo)
         file_layout.addLayout(sheet_row)
 
         info_bar = QFrame()
@@ -649,68 +690,58 @@ class MainWindow(QMainWindow):
         root.addWidget(table_card, 1)
 
     def select_excel_file(self):
-
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Select Excel, TSV, or CSV file",
-            "",
-            "Spreadsheet / Delimited (*.xlsx *.tsv *.csv)"
-        )
-
+        if self.query_builder._generation_thread is not None:
+            QMessageBox.information(self, "Generation in progress", "Wait for or cancel SQL generation before changing the workbook.")
+            return
+        if self._file_thread is not None:
+            return
+        file_path, _ = QFileDialog.getOpenFileName(self, "Select Excel, TSV, or CSV file", "", "Spreadsheet / Delimited (*.xlsx *.tsv *.csv)")
         if not file_path:
             return
+        self._file_thread = QThread(self)
+        self._file_worker = FileLoadWorker(ExcelService(), file_path, self.preview_limit.value(), self.csv_encoding_combo.currentData(), self.csv_delimiter_combo.currentData() or None)
+        self._file_worker.moveToThread(self._file_thread)
+        self._file_thread.started.connect(self._file_worker.run)
+        self._file_worker.finished.connect(self._on_file_loaded)
+        self._file_worker.failed.connect(self._on_file_failed)
+        self._file_worker.finished.connect(self._file_thread.quit, Qt.ConnectionType.DirectConnection)
+        self._file_worker.failed.connect(self._file_thread.quit, Qt.ConnectionType.DirectConnection)
+        self._file_thread.finished.connect(self._file_worker.deleteLater, Qt.ConnectionType.DirectConnection)
+        self._file_thread.finished.connect(self._file_thread.deleteLater)
+        self._file_thread.finished.connect(self._clear_file_thread)
+        self.browse_btn.setEnabled(False)
+        self.file_path_label.setText("Loading spreadsheet...")
+        self._file_thread.start()
 
-        try:
+    def _clear_file_thread(self):
+        self._file_thread = None
+        self._file_worker = None
+        self.browse_btn.setEnabled(True)
 
-            sheet_names = self.excel.open_file(file_path)
-            self.query_builder.refresh_workbook()
+    def _on_file_failed(self, message):
+        self.file_path_label.setText(str(self.excel.file_path) if self.excel.file_path else "No Excel file selected")
+        QMessageBox.critical(self, "Excel file error", message)
 
-            self.file_path_label.setText(file_path)
-
-            self.sheet_combo.blockSignals(True)
-
-            self.sheet_combo.clear()
-            self.sheet_combo.addItems(sheet_names)
-
-            self.sheet_combo.setEnabled(bool(sheet_names))
-
-            self.sheet_combo.blockSignals(False)
-
-            if sheet_names:
-
-                self.preview_selected_sheet(
-                    self.sheet_combo.currentText()
-                )
-
-            else:
-
-                self.excel_table.clear()
-                self.excel_table.setRowCount(0)
-                self.excel_table.setColumnCount(0)
-
-                self.excel_info.setText(
-                    "The workbook does not contain worksheets."
-                )
-
-        except Exception as exc:
-
-            self.excel.close()
-            self.query_builder.clear_workbook()
-
-            self.sheet_combo.blockSignals(True)
-            self.sheet_combo.clear()
-            self.sheet_combo.setEnabled(False)
-            self.sheet_combo.blockSignals(False)
-
+    def _on_file_loaded(self, service, file_path, preview):
+        self.excel.close()
+        self.excel = service
+        self.query_builder.excel = service
+        self._initial_preview = preview
+        self.query_builder.refresh_workbook()
+        self.file_path_label.setText(file_path)
+        sheet_names = service.get_sheet_names()
+        self.sheet_combo.blockSignals(True)
+        self.sheet_combo.clear()
+        self.sheet_combo.addItems(sheet_names)
+        self.sheet_combo.setEnabled(bool(sheet_names))
+        self.sheet_combo.blockSignals(False)
+        if sheet_names:
+            self.preview_selected_sheet(self.sheet_combo.currentText())
+        else:
             self.excel_table.clear()
             self.excel_table.setRowCount(0)
             self.excel_table.setColumnCount(0)
-
-            QMessageBox.critical(
-                self,
-                "Excel file error",
-                str(exc)
-            )
+            self.excel_info.setText("The workbook does not contain worksheets.")
 
     def preview_selected_sheet(self, *args):
 
@@ -724,10 +755,14 @@ class MainWindow(QMainWindow):
 
         try:
 
-            result = self.excel.preview_sheet(
-                sheet_name,
-                self.preview_limit.value()
-            )
+            if self._initial_preview and self._initial_preview.get("sheet_name") == sheet_name and self._initial_preview.get("limit", self.preview_limit.value()) == self.preview_limit.value():
+                result = self._initial_preview
+                self._initial_preview = None
+            elif self.excel.file_path and self.excel.workbook is not None:
+                self._queue_sheet_preview(sheet_name)
+                return
+            else:
+                result = self.excel.preview_sheet(sheet_name, self.preview_limit.value())
 
             headers = result["headers"]
             rows = result["rows"]
@@ -783,7 +818,50 @@ class MainWindow(QMainWindow):
                 str(exc)
             )
 
+    def _queue_sheet_preview(self, sheet):
+        request = (str(self.excel.file_path), sheet, self.preview_limit.value())
+        if self._preview_thread is not None:
+            if self._preview_worker and (self._preview_worker.path, self._preview_worker.sheet, self._preview_worker.limit) != request:
+                self._pending_preview = request
+            return
+        self._pending_preview = None
+        self._preview_thread = QThread(self)
+        self._preview_worker = SheetPreviewWorker(*request)
+        self._preview_worker.moveToThread(self._preview_thread)
+        self._preview_thread.started.connect(self._preview_worker.run)
+        self._preview_worker.finished.connect(self._on_sheet_preview)
+        self._preview_worker.failed.connect(self._on_sheet_preview_failed)
+        self._preview_worker.finished.connect(self._preview_thread.quit, Qt.ConnectionType.DirectConnection)
+        self._preview_worker.failed.connect(self._preview_thread.quit, Qt.ConnectionType.DirectConnection)
+        self._preview_thread.finished.connect(self._preview_worker.deleteLater, Qt.ConnectionType.DirectConnection)
+        self._preview_thread.finished.connect(self._preview_thread.deleteLater)
+        self._preview_thread.finished.connect(self._clear_preview_thread)
+        self.excel_info.setText(f"Loading preview for {sheet}...")
+        self._preview_thread.start()
+
+    def _clear_preview_thread(self):
+        self._preview_thread = None
+        self._preview_worker = None
+        if self._pending_preview and self.excel.file_path and str(self.excel.file_path) == self._pending_preview[0] and self.sheet_combo.currentText() == self._pending_preview[1]:
+            self.preview_selected_sheet()
+        self._pending_preview = None
+
+    def _on_sheet_preview(self, path, preview):
+        if not self.excel.file_path or str(self.excel.file_path) != path or preview.get("sheet_name") != self.sheet_combo.currentText():
+            return
+        if self._pending_preview:
+            return
+        self._initial_preview = preview
+        self.preview_selected_sheet()
+
+    def _on_sheet_preview_failed(self, message):
+        if self.excel.file_path and self._preview_worker and str(self.excel.file_path) == self._preview_worker.path:
+            QMessageBox.critical(self, "Excel preview failed", message)
+
     def paste_clipboard_data(self):
+        if self.query_builder._generation_thread is not None or self._file_thread is not None:
+            QMessageBox.information(self, "Workbook busy", "Wait for the current workbook operation before changing it.")
+            return
         from PySide6.QtWidgets import QApplication
         text = QApplication.clipboard().text()
         if not text or not text.strip():
@@ -791,6 +869,8 @@ class MainWindow(QMainWindow):
             return
         try:
             sheet_names = self.excel.load_delimited_text(text, sheet_name="Clipboard")
+            self._pending_preview = None
+            self._initial_preview = None
             self.query_builder.refresh_workbook()
             self.file_path_label.setText("Clipboard (WPS / TSV)")
             self.sheet_combo.blockSignals(True)
@@ -804,7 +884,12 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Clipboard parse failed", str(exc))
 
     def clear_excel(self):
+        if self.query_builder._generation_thread is not None or self._file_thread is not None:
+            QMessageBox.information(self, "Workbook busy", "Wait for the current workbook operation before clearing it.")
+            return
 
+        self._pending_preview = None
+        self._initial_preview = None
         self.excel.close()
 
         self.file_path_label.setText(
@@ -880,6 +965,29 @@ class MainWindow(QMainWindow):
         header_layout.addWidget(refresh_btn)
         root.addWidget(header_card)
 
+        privacy_card = QFrame()
+        privacy_card.setProperty("card", True)
+        privacy_layout = QHBoxLayout(privacy_card)
+        privacy_layout.setContentsMargins(14, 10, 14, 10)
+        self.history_store_sql = QCheckBox("Store generated SQL (may contain spreadsheet values)")
+        self.history_store_sql.setChecked(self.history.store_sql)
+        self.history_store_sql.toggled.connect(self.on_history_store_changed)
+        self.history_retention = QSpinBox()
+        self.history_retention.setRange(1, 1000)
+        self.history_retention.setValue(self.history.retention)
+        self.history_retention.valueChanged.connect(self.on_history_retention_changed)
+        redact_btn = QPushButton("Redact saved SQL")
+        redact_btn.clicked.connect(self.redact_history_sql)
+        clear_btn = QPushButton("Clear history")
+        clear_btn.clicked.connect(self.clear_history)
+        privacy_layout.addWidget(self.history_store_sql)
+        privacy_layout.addWidget(QLabel("Keep entries"))
+        privacy_layout.addWidget(self.history_retention)
+        privacy_layout.addStretch(1)
+        privacy_layout.addWidget(redact_btn)
+        privacy_layout.addWidget(clear_btn)
+        root.addWidget(privacy_card)
+
         # Filter bar
         filter_card = QFrame()
         filter_card.setProperty("card", True)
@@ -899,6 +1007,16 @@ class MainWindow(QMainWindow):
 
         filter_layout.addWidget(self.history_search, 1)
         filter_layout.addWidget(self.history_status_filter)
+        self.history_compare_a = SearchableComboBox()
+        self.history_compare_b = SearchableComboBox()
+        self.history_compare_a.setMinimumWidth(170)
+        self.history_compare_b.setMinimumWidth(170)
+        compare_btn = QPushButton("Compare runs")
+        compare_btn.clicked.connect(self.compare_history)
+        filter_layout.addWidget(QLabel("Compare"))
+        filter_layout.addWidget(self.history_compare_a)
+        filter_layout.addWidget(self.history_compare_b)
+        filter_layout.addWidget(compare_btn)
         root.addWidget(filter_card)
 
         # Activity timeline scroll container
@@ -934,6 +1052,62 @@ class MainWindow(QMainWindow):
         root.addWidget(timeline_card, 1)
         self.refresh_history()
 
+    def on_history_store_changed(self, enabled):
+        self.history.store_sql = enabled
+        self.settings.setValue("history/store_sql", enabled)
+
+    def on_history_retention_changed(self, value):
+        self.history.retention = value
+        self.history.apply_retention()
+        self.settings.setValue("history/retention", value)
+        self.refresh_history()
+
+    def redact_history_sql(self):
+        answer = QMessageBox.question(self, "Redact saved SQL", "Remove SQL text from all saved history entries? Activity metadata will remain.", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
+        if answer == QMessageBox.StandardButton.Yes:
+            self.history.redact_sql()
+            self.refresh_history()
+
+    def clear_history(self):
+        answer = QMessageBox.question(self, "Clear history", "Delete all local query history?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
+        if answer == QMessageBox.StandardButton.Yes:
+            self.history.clear()
+            self.refresh_history()
+
+    def compare_history(self):
+        import difflib
+        import json
+        a = self.history_compare_a.currentData()
+        b = self.history_compare_b.currentData()
+        if a is None or b is None or a < 0 or b < 0 or a == b:
+            QMessageBox.information(self, "Select two runs", "Choose two different history entries to compare.")
+            return
+        first, second = self._history_entries[a], self._history_entries[b]
+        sections = []
+        if first.get("mapping_snapshot") or second.get("mapping_snapshot"):
+            left = json.dumps(first.get("mapping_snapshot", {}), indent=2, sort_keys=True).splitlines()
+            right = json.dumps(second.get("mapping_snapshot", {}), indent=2, sort_keys=True).splitlines()
+            diff = list(difflib.unified_diff(left, right, fromfile="Run A mapping", tofile="Run B mapping", lineterm=""))
+            sections.append("\n".join(diff) if diff else "Mappings are identical.")
+        if first.get("sql_text") and second.get("sql_text"):
+            diff = list(difflib.unified_diff(first["sql_text"].splitlines(), second["sql_text"].splitlines(), fromfile="Run A SQL", tofile="Run B SQL", lineterm=""))
+            sections.append("\n".join(diff) if diff else "SQL is identical.")
+        elif first.get("sql_text") or second.get("sql_text"):
+            sections.append("SQL comparison unavailable: one run did not store SQL text.")
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Compare query runs")
+        dialog.resize(850, 600)
+        layout = QVBoxLayout(dialog)
+        editor = QTextEdit()
+        editor.setReadOnly(True)
+        editor.setPlainText("\n\n".join(sections) or "No comparable data.")
+        editor.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        layout.addWidget(editor)
+        close = QPushButton("Close")
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close)
+        dialog.exec()
+
     def _on_history_filter_changed(self):
         self._history_visible_limit = 5
         self._render_history_timeline()
@@ -944,6 +1118,16 @@ class MainWindow(QMainWindow):
 
     def refresh_history(self):
         self._history_entries = self.history.list_entries()
+        self.history_compare_a.clear()
+        self.history_compare_b.clear()
+        self.history_compare_a.addItem("-- Select run --", -1)
+        self.history_compare_b.addItem("-- Select run --", -1)
+        for index, entry in enumerate(self._history_entries):
+            if not entry.get("sql_text") and not entry.get("mapping_snapshot"):
+                continue
+            label = f"{entry.get('date_time', '')} | {entry.get('operation', '')} | {entry.get('sql_reference') or 'metadata'}"
+            self.history_compare_a.addItem(label, index)
+            self.history_compare_b.addItem(label, index)
         self._history_visible_limit = 5
         generated_count = sum(1 for e in self._history_entries if e.get("status") == "generated")
         blocked_count = sum(1 for e in self._history_entries if e.get("status") == "blocked")
@@ -1152,9 +1336,9 @@ class MainWindow(QMainWindow):
         root = QVBoxLayout(self.templates_tab)
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(12)
-        self.template_table = QTableWidget(0, 4)
+        self.template_table = QTableWidget(0, 5)
         self.template_table.setHorizontalHeaderLabels([
-            "Name", "Mode", "Operation", "Workbook"
+            "Name", "Mode", "Operation", "Workbook", "Version"
         ])
         self.template_table.horizontalHeader().setStretchLastSection(True)
         self.template_table.setAlternatingRowColors(True)
@@ -1166,7 +1350,7 @@ class MainWindow(QMainWindow):
         template_header = self.template_table.horizontalHeader()
         template_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         template_header.setMinimumSectionSize(88)
-        for column, width in enumerate((220, 170, 130, 280)):
+        for column, width in enumerate((220, 170, 130, 280, 80)):
             self.template_table.setColumnWidth(column, width)
             header_item = self.template_table.horizontalHeaderItem(column)
             if header_item:
@@ -1183,12 +1367,21 @@ class MainWindow(QMainWindow):
         delete_btn.setProperty("danger", True)
         refresh_btn = QPushButton("Refresh")
         load_btn = QPushButton("Load selected")
+        restore_btn = QPushButton("Restore version")
+        restore_btn.clicked.connect(self.restore_template_version)
+        export_btn = QPushButton("Export JSON")
+        import_btn = QPushButton("Import JSON")
+        export_btn.clicked.connect(self.export_template)
+        import_btn.clicked.connect(self.import_template)
         save_btn.clicked.connect(self.save_template)
         delete_btn.clicked.connect(self.delete_template)
         refresh_btn.clicked.connect(self.refresh_templates)
         load_btn.clicked.connect(self.load_template)
         buttons.addWidget(save_btn)
         buttons.addWidget(load_btn)
+        buttons.addWidget(restore_btn)
+        buttons.addWidget(export_btn)
+        buttons.addWidget(import_btn)
         buttons.addWidget(refresh_btn)
         buttons.addStretch(1)
         buttons.addWidget(delete_btn)
@@ -1208,6 +1401,7 @@ class MainWindow(QMainWindow):
                 template.get("mode", ""),
                 template.get("operation", ""),
                 template.get("workbook_name", ""),
+                template.get("version", 1),
             ]
             for column, value in enumerate(values):
                 item = QTableWidgetItem(str(value))
@@ -1230,6 +1424,7 @@ class MainWindow(QMainWindow):
                 "key_columns": target.key_columns,
                 "value_sources": target.value_sources,
                 "sql_expressions": target.sql_expressions,
+                "transformations": target.transformations,
                 "insert_column_map": (
                     target.column_map if target.insert_mapping_active
                     else target.insert_column_map
@@ -1252,9 +1447,66 @@ class MainWindow(QMainWindow):
             self.query_builder.operation_combo.currentText(),
             workbook_name,
             engine_id=self.query_builder.selected_engine_id(),
+            settings={"environment": self.query_builder.env_combo.currentText(), "expected_rows": self.query_builder.expected_rows_spin.value(),
+                      "strict": self.query_builder.strict_checkbox.isChecked(), "require_verified": self.query_builder.require_verified_checkbox.isChecked(),
+                      "batch_size": self.query_builder.batch_size_spin.value(), "variant": self.query_builder.export_variant_combo.currentData(),
+                      "transaction": self.query_builder.transaction_checkbox.isChecked(), "separate_verification": self.query_builder.separate_verification_checkbox.isChecked(),
+                      "check_syntax": self.query_builder.syntax_checkbox.isChecked(),
+                      "insert_mode": self.query_builder.insert_mode_combo.currentText(), "insert_select_sql": self.query_builder.insert_select_editor.toPlainText()},
         )
         self.refresh_templates()
         QMessageBox.information(self, "Template saved", name.strip())
+
+    def export_template(self):
+        row = self.template_table.currentRow()
+        if row < 0:
+            QMessageBox.warning(self, "No template selected", "Select a template first.")
+            return
+        name = self.template_table.item(row, 0).text()
+        path, _ = QFileDialog.getSaveFileName(self, "Export template", "", "JSON files (*.json)")
+        if not path:
+            return
+        try:
+            self.templates.export_template(name, path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+            return
+        QMessageBox.information(self, "Template exported", path)
+
+    def import_template(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import template", "", "JSON files (*.json)")
+        if not path:
+            return
+        try:
+            name = self.templates.import_template(path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Import failed", str(exc))
+            return
+        self.refresh_templates()
+        QMessageBox.information(self, "Template imported", name)
+
+    def restore_template_version(self):
+        row = self.template_table.currentRow()
+        if row < 0:
+            QMessageBox.warning(self, "No template selected", "Select a template first.")
+            return
+        name = self.template_table.item(row, 0).text()
+        template = next((item for item in self.templates.list_templates() if item.get("name") == name), None)
+        versions = (template or {}).get("versions", [])
+        if not versions:
+            QMessageBox.information(self, "No previous versions", "This template has no saved versions yet.")
+            return
+        choices = [f"Version {item.get('version', '?')} — {item.get('updated_at', '')}" for item in versions]
+        selected, accepted = QInputDialog.getItem(self, "Restore template version", "Choose a version to restore as a new version:", choices, 0, False)
+        if not accepted:
+            return
+        try:
+            restored = self.templates.restore_version(name, versions[choices.index(selected)].get("version"))
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Restore failed", str(exc))
+            return
+        self.refresh_templates()
+        QMessageBox.information(self, "Version restored", f"{name}: version {restored.get('version')} is now current.")
 
     def delete_template(self):
         row = self.template_table.currentRow()
@@ -1265,6 +1517,9 @@ class MainWindow(QMainWindow):
         self.refresh_templates()
 
     def load_template(self):
+        if self.query_builder._generation_thread is not None:
+            QMessageBox.information(self, "Generation in progress", "Wait for or cancel SQL generation before loading a template.")
+            return
         row = self.template_table.currentRow()
         if row < 0:
             QMessageBox.warning(self, "No template selected", "Select a template first.")
@@ -1281,11 +1536,17 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Schema required", "Connect to a database or import a schema before loading a template.")
             return
         if template.get("engine_id"):
+            if self.schema_catalog.tables and self.schema_catalog.engine_id and self.schema_catalog.engine_id != template["engine_id"]:
+                QMessageBox.warning(self, "Engine mismatch", "Load schema metadata for the template's database engine before applying it.")
+                return
+            if has_live and self.db.engine_id != template["engine_id"]:
+                QMessageBox.warning(self, "Engine mismatch", "Connect to the template's database engine before applying it.")
+                return
             self.query_builder.set_engine(template["engine_id"])
         sheets = self.excel.get_sheet_names() if self.excel.is_loaded else []
         template_operation = template.get("operation")
         for target_data in template.get("targets", []):
-            schema = target_data["schema"]
+            schema = target_data.get("schema") or (get_dialect(template["engine_id"]).default_schema if template.get("engine_id") else "") or ""
             table = target_data["table"]
             key = f"{schema}.{table}"
             try:
@@ -1343,6 +1604,10 @@ class MainWindow(QMainWindow):
                 col: value for col, value in target_data.get("sql_expressions", {}).items()
                 if col in valid_names and isinstance(value, str)
             }
+            target.transformations = {
+                col: value for col, value in target_data.get("transformations", {}).items()
+                if col in valid_names and value in ("trim", "upper", "lower", "date", "number", "blank_to_null")
+            }
         mode = template.get("mode")
         if mode in (MappingService.SEPARATE, MappingService.SHARED):
             self.query_builder.mapping.set_mode(mode)
@@ -1355,9 +1620,28 @@ class MainWindow(QMainWindow):
                 for target in self.query_builder.mapping.get_targets():
                     self.query_builder.mapping.set_insert_mapping_mode(target.target_key, True)
             self.query_builder.operation_combo.setCurrentIndex(index)
+        settings = template.get("settings", {})
+        if settings.get("environment") in ("DEV", "STAGING", "PROD"):
+            self.query_builder.env_combo.setCurrentText(settings["environment"])
+        if isinstance(settings.get("expected_rows"), int):
+            self.query_builder.expected_rows_spin.setValue(settings["expected_rows"])
+        self.query_builder.strict_checkbox.setChecked(bool(settings.get("strict", False)))
+        self.query_builder.require_verified_checkbox.setChecked(bool(settings.get("require_verified", False)))
+        if isinstance(settings.get("batch_size"), int):
+            self.query_builder.batch_size_spin.setValue(settings["batch_size"])
+        variant_index = self.query_builder.export_variant_combo.findData(settings.get("variant", "bulk"))
+        if variant_index >= 0:
+            self.query_builder.export_variant_combo.setCurrentIndex(variant_index)
+        self.query_builder.transaction_checkbox.setChecked(bool(settings.get("transaction", False)))
+        self.query_builder.separate_verification_checkbox.setChecked(bool(settings.get("separate_verification", False)))
+        self.query_builder.syntax_checkbox.setChecked(bool(settings.get("check_syntax", True)))
+        mode_index = self.query_builder.insert_mode_combo.findText(settings.get("insert_mode", "INSERT VALUES"))
+        if mode_index >= 0:
+            self.query_builder.insert_mode_combo.setCurrentIndex(mode_index)
+        self.query_builder.insert_select_editor.setPlainText(str(settings.get("insert_select_sql", "")))
         self.query_builder.refresh_targets()
         self.query_builder.refresh_mapping_editor()
-        QMessageBox.information(self, "Template loaded", "Current database schema and workbook were validated.")
+        QMessageBox.information(self, "Template loaded", "Template mappings were restored. Review any missing worksheet assignments before generating SQL.")
 
     # -------------------------------------------------
     # APPLICATION CLEANUP
@@ -1365,6 +1649,11 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
 
+        self.query_builder.stop_generation()
+        if self._file_thread:
+            self._file_thread.wait()
+        if self._preview_thread:
+            self._preview_thread.wait()
         self.db.close()
         self.excel.close()
 

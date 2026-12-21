@@ -57,8 +57,16 @@ _HEADER_ALIASES = {
     "is_nullable": "is_nullable",
     "primary_key": "is_primary_key",
     "is_primary_key": "is_primary_key",
+    "primary_key_position": "primary_key_position",
     "pk": "is_primary_key",
     "column_key": "is_primary_key",
+    "unique": "is_unique",
+    "is_unique": "is_unique",
+    "unique_key": "unique_constraint",
+    "unique_constraint": "unique_constraint",
+    "unique_key_position": "unique_key_position",
+    "unique_constraints": "unique_constraints",
+    "constraint_metadata_known": "constraint_metadata_known",
     "foreign_key": "foreign_key_info",
     "foreign_key_info": "foreign_key_info",
     "default": "column_default",
@@ -169,6 +177,10 @@ class SchemaImporter:
                     merged.setdefault("table_name", table)
                     merged.setdefault("table_type", table_type)
                     merged.setdefault("ordinal_position", idx)
+                    if tbl.get("unique_constraints"):
+                        merged.setdefault("unique_constraints", tbl["unique_constraints"])
+                    if "constraint_metadata_known" in tbl:
+                        merged.setdefault("constraint_metadata_known", tbl["constraint_metadata_known"])
                     if file_engine:
                         merged.setdefault("engine_id", file_engine)
                     rows.append(cls._normalize_row(merged))
@@ -207,6 +219,27 @@ class SchemaImporter:
                     is_verified=False,
                 )
             table_meta = tables_map[key]
+            if row.get("unique_constraints"):
+                raw_constraints = row["unique_constraints"]
+                if isinstance(raw_constraints, str):
+                    try:
+                        raw_constraints = json.loads(raw_constraints)
+                    except ValueError:
+                        raw_constraints = [part.strip() for part in raw_constraints.split(";") if part.strip()]
+                for group in raw_constraints if isinstance(raw_constraints, list) else []:
+                    if isinstance(group, dict):
+                        group = group.get("columns", [])
+                    if isinstance(group, str):
+                        group = [part.strip() for part in group.split(",") if part.strip()]
+                    if isinstance(group, list) and group and group not in table_meta.unique_constraints:
+                        table_meta.unique_constraints.append(group)
+            if "constraint_metadata_known" in row:
+                table_meta.constraint_metadata_known = _parse_bool(row["constraint_metadata_known"], False)
+            if str(row.get("unique_constraint") or "").strip().lower() in ("true", "yes", "1", "uni"):
+                row["is_unique"] = True
+                row["unique_constraint"] = ""
+            if str(row.get("is_primary_key") or "").strip().upper() == "UNI":
+                row["is_unique"] = True
             native_type = str(row.get("native_data_type") or "unknown").strip() or "unknown"
             norm_type = dialect.normalize_data_type(native_type)
             is_null_raw = str(row.get("is_nullable") or "").strip().upper()
@@ -224,6 +257,10 @@ class SchemaImporter:
                 udt_name=str(row.get("udt_name") or native_type),
                 is_nullable=is_nullable,
                 is_primary_key=_parse_bool(row.get("is_primary_key"), False),
+                primary_key_position=_parse_int(row.get("primary_key_position")),
+                is_unique=_parse_bool(row.get("is_unique"), False),
+                unique_constraint=str(row.get("unique_constraint") or "").strip(),
+                unique_key_position=_parse_int(row.get("unique_key_position")),
                 foreign_key_info=str(row.get("foreign_key_info")).strip() if row.get("foreign_key_info") else None,
                 column_default=str(row.get("column_default")) if row.get("column_default") is not None else None,
                 is_identity="YES" if _parse_bool(row.get("is_identity"), False) else "NO",
@@ -236,4 +273,13 @@ class SchemaImporter:
                 is_verified=False,
             )
             table_meta.columns.append(col)
+        for table in tables_map.values():
+            groups = {}
+            for column in table.columns:
+                if column.unique_constraint:
+                    groups.setdefault(column.unique_constraint, []).append(column)
+            for columns in groups.values():
+                ordered = [c.column_name for c in sorted(columns, key=lambda c: c.unique_key_position or c.ordinal_position)]
+                if ordered not in table.unique_constraints:
+                    table.unique_constraints.append(ordered)
         return list(tables_map.values())

@@ -11,6 +11,9 @@ class ColumnMetadata:
     is_nullable: str = "YES"
     is_primary_key: bool = False
     primary_key_position: int | None = None
+    is_unique: bool = False
+    unique_constraint: str = ""
+    unique_key_position: int | None = None
     foreign_key_info: str | None = None
     column_default: str | None = None
     is_identity: str = "NO"
@@ -33,6 +36,9 @@ class ColumnMetadata:
             "is_nullable": self.is_nullable,
             "is_primary_key": self.is_primary_key,
             "primary_key_position": self.primary_key_position,
+            "is_unique": self.is_unique,
+            "unique_constraint": self.unique_constraint,
+            "unique_key_position": self.unique_key_position,
             "foreign_key_info": self.foreign_key_info,
             "column_default": self.column_default,
             "is_identity": self.is_identity,
@@ -55,6 +61,9 @@ class ColumnMetadata:
             is_nullable=str(data.get("is_nullable") or "YES").upper(),
             is_primary_key=bool(data.get("is_primary_key", False)),
             primary_key_position=data.get("primary_key_position"),
+            is_unique=bool(data.get("is_unique", False)),
+            unique_constraint=str(data.get("unique_constraint") or ""),
+            unique_key_position=data.get("unique_key_position"),
             foreign_key_info=data.get("foreign_key_info"),
             column_default=data.get("column_default"),
             is_identity="YES" if str(data.get("is_identity", "NO")).upper() in ("YES", "TRUE", "1") else "NO",
@@ -78,6 +87,8 @@ class TableMetadata:
     catalog: str = ""
     database_name: str = ""
     columns: list[ColumnMetadata] = field(default_factory=list)
+    unique_constraints: list[list[str]] = field(default_factory=list)
+    constraint_metadata_known: bool | None = None
     metadata_source: str = "manual"
     is_verified: bool = False
 
@@ -190,6 +201,22 @@ class SchemaCatalog:
         if not table:
             return []
         return [c.to_dict() for c in sorted(table.columns, key=lambda x: x.ordinal_position)]
+
+    def get_unique_constraints(self, schema_name: str, table_name: str) -> list[list[str]]:
+        key = f"{schema_name}.{table_name}" if schema_name else table_name
+        table = self.tables.get(key)
+        if not table:
+            return []
+        result = [list(group) for group in table.unique_constraints if group]
+        for column in table.columns:
+            if column.is_unique and [column.column_name] not in result:
+                result.append([column.column_name])
+        return result
+
+    def constraints_known(self, schema_name: str, table_name: str) -> bool | None:
+        key = f"{schema_name}.{table_name}" if schema_name else table_name
+        table = self.tables.get(key)
+        return table.constraint_metadata_known if table else None
 
     def clear(self) -> None:
         self.tables.clear()

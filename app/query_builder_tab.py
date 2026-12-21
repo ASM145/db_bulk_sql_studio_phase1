@@ -1,24 +1,29 @@
+from copy import deepcopy
 from pathlib import Path
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QUrl, QThread
 from PySide6.QtGui import QDesktopServices, QFontDatabase
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTreeWidget, QTreeWidgetItem,
     QTableWidget, QTableWidgetItem, QComboBox, QPushButton, QLabel,
     QGroupBox, QSplitter, QMessageBox, QHeaderView, QAbstractItemView,
     QLineEdit, QTabWidget, QTextEdit, QFileDialog, QCheckBox, QPlainTextEdit,
-    QFrame, QSizePolicy, QSpinBox, QInputDialog,
+    QFrame, QSizePolicy, QSpinBox, QInputDialog, QProgressBar,
 )
 
 from app.dialects import default_registry, get_dialect
+from app.excel_service import ExcelService
 from app.mapping.mapping_service import MappingService
 from app.query.prompt_builder import PromptBuilder, PromptContext
 from app.query.query_models import QueryTarget
-from app.query.sql_generator import SqlGenerator, is_sequence_backed
-from app.query.query_validator import QueryValidator
+from app.query.sql_generator import is_sequence_backed
+from app.query.generation_service import GenerationInput, GenerationService
+from app.query.options import GenerationOptions, ValidationPolicy
 from app.schema.schema_models import SchemaCatalog
 from app.services.history_service import HistoryService
 from app.services.export_service import ExportService
 from app.ui.widgets import SearchableComboBox, SmoothScrollPage
+from app.ui.workers import GenerationWorker
+from app.sql_reference_tab import SqlSyntaxHighlighter
 
 
 class QueryBuilderTab(QWidget):
@@ -29,11 +34,17 @@ class QueryBuilderTab(QWidget):
         self.schema_catalog = schema_catalog if schema_catalog is not None else SchemaCatalog()
         self.mapping = MappingService()
         self.target_columns = {}
+        self.target_constraints = {}
         self.current_target_key = None
+        self._active_engine = ""
         self._loading_mapping_editor = False
         self._last_diagnostics = ""
         self._last_export_dir = Path.home() / ".db_bulk_sql_studio"
-        self.history = HistoryService(Path.home() / ".db_bulk_sql_studio")
+        self.history = HistoryService(Path.home() / ".db_bulk_sql_studio", store_sql=False)
+        self._last_report = None
+        self._generation_thread = None
+        self._generation_worker = None
+        self._generation_fingerprint = None
         self._build_ui()
 
     def _build_ui(self):
@@ -140,6 +151,9 @@ class QueryBuilderTab(QWidget):
         self.expected_rows_spin.setMinimumWidth(90)
         self.expected_rows_spin.valueChanged.connect(self.update_prompt_preview)
 
+        self.syntax_checkbox = QCheckBox("Static SQL syntax check")
+        self.syntax_checkbox.setChecked(True)
+        self.syntax_checkbox.setToolTip("Parse generated SQL locally; parser support varies for uncommon dialect features.")
         self.dialect_badge = QLabel("Engine: Not selected")
         self.dialect_badge.setStyleSheet(
             "background: #FEF3C7; color: #92400E; border: 1px solid #FDE68A; "
@@ -152,11 +166,46 @@ class QueryBuilderTab(QWidget):
         toolbar_row2.addWidget(self.worksheet_combo, 1)
         toolbar_row2.addWidget(expected_lbl)
         toolbar_row2.addWidget(self.expected_rows_spin)
+        toolbar_row2.addWidget(self.syntax_checkbox)
         toolbar_row2.addStretch(1)
         toolbar_row2.addWidget(self.dialect_badge)
 
+        toolbar_row3 = QHBoxLayout()
+        toolbar_row3.setContentsMargins(0, 0, 0, 0)
+        toolbar_row3.setSpacing(10)
+        self.strict_checkbox = QCheckBox("Strict validation (automatic in PROD)")
+        self.strict_checkbox.setToolTip("Block type mismatches and expected row-count mismatches. PROD is strict by default.")
+        self.require_verified_checkbox = QCheckBox("Require verified schema")
+        self.require_verified_checkbox.setToolTip("Block file-imported or manual schema metadata when enabled.")
+        self.batch_size_spin = QSpinBox()
+        self.batch_size_spin.setRange(0, 1000000)
+        self.batch_size_spin.setSpecialValueText("All rows")
+        self.batch_size_spin.setToolTip("Rows per generated batch; 0 generates one batch for all rows.")
+        self.export_variant_combo = SearchableComboBox()
+        self.export_variant_combo.addItem("Bulk (recommended)", "bulk")
+        self.export_variant_combo.addItem("Individual", "individual")
+        self.export_variant_combo.addItem("Both (individual commented)", "both")
+        self.transaction_checkbox = QCheckBox("Wrap writes in a transaction")
+        self.separate_verification_checkbox = QCheckBox("Separate verification SELECTs")
+        self.separate_verification_checkbox.setToolTip("Keep verification SELECTs out of the main SQL; export them separately.")
+        toolbar_row3.addWidget(self.strict_checkbox)
+        toolbar_row3.addWidget(self.require_verified_checkbox)
+        toolbar_row3.addWidget(QLabel("Batch size"))
+        toolbar_row3.addWidget(self.batch_size_spin)
+        toolbar_row3.addWidget(QLabel("Export variant"))
+        toolbar_row3.addWidget(self.export_variant_combo)
+        toolbar_row3.addWidget(self.transaction_checkbox)
+        toolbar_row3.addWidget(self.separate_verification_checkbox)
+        self.generation_progress = QProgressBar()
+        self.generation_progress.setRange(0, 100)
+        self.generation_progress.setVisible(False)
+        self.generation_progress.setMaximumWidth(160)
+        toolbar_row3.addWidget(self.generation_progress)
+        toolbar_row3.addStretch(1)
+
         toolbar_outer.addLayout(toolbar_row1)
         toolbar_outer.addLayout(toolbar_row2)
+        toolbar_outer.addLayout(toolbar_row3)
         root.addWidget(toolbar)
 
         # -------------------------------------------------
@@ -336,10 +385,10 @@ class QueryBuilderTab(QWidget):
         self.column_search.textChanged.connect(self.filter_column_mapping_table)
         mapping_layout.addWidget(self.column_search)
 
-        self.column_mapping_table = QTableWidget(0, 7)
-        self.column_mapping_table.setColumnCount(7)
+        self.column_mapping_table = QTableWidget(0, 8)
+        self.column_mapping_table.setColumnCount(8)
         self.column_mapping_table.setHorizontalHeaderLabels([
-            "Database column", "Type", "WHERE key?", "Enable", "Excel header", "Value source", "SQL expression"
+            "Database column", "Type", "WHERE key?", "Enable", "Excel header", "Value source", "SQL expression", "Transform"
         ])
         self.column_mapping_table.setMinimumHeight(200)
         self.column_mapping_table.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -356,7 +405,7 @@ class QueryBuilderTab(QWidget):
         self.column_mapping_table.setColumnWidth(2, 90)
         mapping_header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
         self.column_mapping_table.setColumnWidth(3, 72)
-        for column in (0, 4, 5, 6):
+        for column in (0, 4, 5, 6, 7):
             mapping_header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
         for column in range(self.column_mapping_table.columnCount()):
             header_item = self.column_mapping_table.horizontalHeaderItem(column)
@@ -389,6 +438,25 @@ class QueryBuilderTab(QWidget):
         self.preview_text.setReadOnly(True)
         self.preview_text.setMaximumHeight(135)
         preview_layout.addWidget(self.preview_text)
+        diagnostics_controls = QHBoxLayout()
+        self.diagnostics_filter = QLineEdit()
+        self.diagnostics_filter.setPlaceholderText("Filter issues by target, worksheet, column, or reason...")
+        self.diagnostics_filter.textChanged.connect(self.render_cell_problems)
+        self.diagnostics_show_values = QCheckBox("Show cell values")
+        self.diagnostics_show_values.toggled.connect(self.render_cell_problems)
+        issues_export = QPushButton("Export issues CSV")
+        issues_export.clicked.connect(self.export_issues)
+        diagnostics_controls.addWidget(self.diagnostics_filter, 1)
+        diagnostics_controls.addWidget(self.diagnostics_show_values)
+        diagnostics_controls.addWidget(issues_export)
+        preview_layout.addLayout(diagnostics_controls)
+        self.diagnostics_table = QTableWidget(0, 6)
+        self.diagnostics_table.setHorizontalHeaderLabels(["Target", "Worksheet", "Data row", "Column", "Issue", "Value"])
+        self.diagnostics_table.setMaximumHeight(140)
+        self.diagnostics_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.diagnostics_table.setAlternatingRowColors(True)
+        self.diagnostics_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        preview_layout.addWidget(self.diagnostics_table)
         output_layout.addWidget(preview_box)
 
         sql_box = QFrame()
@@ -408,6 +476,12 @@ class QueryBuilderTab(QWidget):
         self.bulk_output.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         self.output_tabs.addTab(self.individual_output, "Individual SQL")
         self.output_tabs.addTab(self.bulk_output, "Bulk SQL")
+        self.verification_output = QTextEdit()
+        self.verification_output.setObjectName("verificationSqlOutput")
+        self.verification_output.setReadOnly(True)
+        self.verification_output.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.output_tabs.addTab(self.verification_output, "Verification SELECTs")
+        self.output_highlighters = [SqlSyntaxHighlighter(editor.document()) for editor in (self.individual_output, self.bulk_output, self.verification_output)]
         sql_layout.addWidget(self.output_tabs, 1)
 
         output_buttons = QHBoxLayout()
@@ -422,12 +496,25 @@ class QueryBuilderTab(QWidget):
         open_folder_btn.clicked.connect(self.open_output_folder)
         export_btn = QPushButton("Export .sql")
         export_btn.setProperty("primary", True)
+        verification_btn = QPushButton("Export verification")
+        rollback_btn = QPushButton("Export rollback guide")
+        rollback_btn.clicked.connect(self.export_rollback)
+        self.output_search = QLineEdit()
+        self.output_search.setPlaceholderText("Find in SQL...")
+        self.output_search.returnPressed.connect(self.find_in_output)
+        find_btn = QPushButton("Find next")
+        find_btn.clicked.connect(self.find_in_output)
         copy_individual.clicked.connect(lambda: self.copy_output(self.individual_output))
         copy_bulk.clicked.connect(lambda: self.copy_output(self.bulk_output))
         export_btn.clicked.connect(self.export_sql)
+        verification_btn.clicked.connect(self.export_verification)
         output_buttons.addWidget(copy_individual)
         output_buttons.addWidget(copy_bulk)
         output_buttons.addWidget(copy_diagnostics)
+        output_buttons.addWidget(verification_btn)
+        output_buttons.addWidget(rollback_btn)
+        output_buttons.addWidget(self.output_search)
+        output_buttons.addWidget(find_btn)
         output_buttons.addStretch(1)
         output_buttons.addWidget(open_folder_btn)
         output_buttons.addWidget(export_btn)
@@ -522,6 +609,20 @@ class QueryBuilderTab(QWidget):
 
     def on_engine_changed(self):
         engine_id = self.selected_engine_id()
+        if self._active_engine and self._active_engine != engine_id:
+            self.mapping.clear()
+            self.target_columns.clear()
+            self.target_constraints.clear()
+            self.current_target_key = None
+            self.database_tree.clear()
+            self.individual_output.clear()
+            self.bulk_output.clear()
+            self.verification_output.clear()
+            self.refresh_targets()
+            self.refresh_mapping_editor()
+            if self.schema_catalog.engine_id and self.schema_catalog.engine_id != engine_id:
+                self.schema_catalog.set_engine(engine_id, clear_on_change=True)
+        self._active_engine = engine_id
         if not engine_id:
             self.dialect_badge.setText("Engine: Not selected")
             self.dialect_badge.setStyleSheet(
@@ -547,16 +648,15 @@ class QueryBuilderTab(QWidget):
         self.insert_select_editor.setVisible(
             is_insert and self.insert_mode_combo.currentText() == "INSERT INTO SELECT"
         )
-        self.auto_map_btn.setVisible(is_insert or operation == "UPSERT")
+        self.auto_map_btn.setVisible(True)
         engine_name = get_dialect(self.selected_engine_id()).display_name if self.selected_engine_id() else "target database"
         if is_insert:
-            self.mapping_help.setText(
-                f"Auto-maps matching Excel headers. Identity/sequence columns are handled by {engine_name}."
-            )
-            self.mapping_help.setToolTip(
-                f"INSERT maps matching Excel headers automatically. Review each enabled mapping. "
-                f"Identity and generated columns are supplied by {engine_name}."
-            )
+            if self.insert_mode_combo.currentText() == "INSERT INTO SELECT":
+                self.mapping_help.setText("Enable target columns; SELECT expressions must match the database column order shown. Worksheet rows are not used.")
+                self.mapping_help.setToolTip("The SELECT statement supplies values; worksheet headers only select target columns. Identity/sequence columns are omitted.")
+            else:
+                self.mapping_help.setText(f"Auto-maps matching Excel headers. Identity/sequence columns are handled by {engine_name}.")
+                self.mapping_help.setToolTip(f"INSERT maps matching Excel headers automatically. Review each enabled mapping. Identity and generated columns are supplied by {engine_name}.")
         elif operation == "UPSERT":
             self.mapping_help.setText(
                 "Check conflict/key columns AND enable columns to insert/update."
@@ -595,8 +695,13 @@ class QueryBuilderTab(QWidget):
         if not target.worksheet:
             QMessageBox.information(self, "Worksheet required", "Select a worksheet before mapping Excel columns.")
             return
-        headers = self.excel.get_sheet_data(target.worksheet)["headers"]
-        self.auto_map_insert_columns(target, headers)
+        headers = self._headers_for_sheet(target.worksheet)
+        if self.operation_combo.currentText() in ("INSERT", "UPSERT"):
+            if self.operation_combo.currentText() == "UPSERT":
+                self.suggest_key_mapping(target, headers)
+            self.auto_map_insert_columns(target, headers)
+        else:
+            self.suggest_key_mapping(target, headers)
         self.refresh_targets()
         self.refresh_mapping_editor()
 
@@ -609,7 +714,10 @@ class QueryBuilderTab(QWidget):
             self.database_tree.addTopLevelItem(item)
 
     def _has_live_db(self) -> bool:
-        return bool(getattr(self.db, "_conn", None) and not self.db._conn.closed)
+        connected = bool(getattr(self.db, "_conn", None) and not self.db._conn.closed)
+        selected = self.selected_engine_id()
+        engine = getattr(self.db, "engine_id", "postgresql")
+        return connected and (not selected or engine == selected)
 
     def _get_tables_for_schema(self, schema: str) -> list[dict]:
         catalog_tables = self.schema_catalog.get_tables(schema)
@@ -628,6 +736,7 @@ class QueryBuilderTab(QWidget):
         return []
 
     def refresh_from_catalog(self) -> None:
+        self.target_constraints.clear()
         schemas = self.schema_catalog.get_schemas()
         self.set_schemas(schemas)
         for i in range(self.database_tree.topLevelItemCount()):
@@ -838,6 +947,7 @@ class QueryBuilderTab(QWidget):
         key = self.targets_table.item(row, 0).data(Qt.ItemDataRole.UserRole)
         self.mapping.remove_target(key)
         self.target_columns.pop(key, None)
+        self.target_constraints.pop(key, None)
         self.current_target_key = None
         self.column_mapping_table.setRowCount(0)
         self.refresh_targets()
@@ -855,6 +965,20 @@ class QueryBuilderTab(QWidget):
     def refresh_workbook(self):
         self.refresh_mapping_editor()
 
+    def _headers_for_sheet(self, sheet):
+        if hasattr(self.excel, "get_headers"):
+            return self.excel.get_headers(sheet)
+        return self.excel.get_sheet_data(sheet)["headers"]
+
+    def _cached_row_count(self, sheet):
+        if hasattr(self.excel, "_virtual_sheets") and sheet in self.excel._virtual_sheets:
+            return len(self.excel._virtual_sheets[sheet]["rows"])
+        if hasattr(self.excel, "_sheet_cache") and sheet in self.excel._sheet_cache:
+            return len(self.excel._sheet_cache[sheet][1]["rows"])
+        if not hasattr(self.excel, "_sheet_cache"):
+            return len(self.excel.get_sheet_data(sheet).get("rows", []))
+        return None
+
     @staticmethod
     def _normalized_column_name(value):
         return "".join(char.casefold() for char in str(value) if char.isalnum())
@@ -862,11 +986,15 @@ class QueryBuilderTab(QWidget):
     def auto_map_insert_columns(self, target, headers):
         """Map only unambiguous matching headers for writable, non-generated columns."""
         def writable(column):
-            return (
-                str(column.get("is_identity", "NO")).upper() not in ("YES", "TRUE", "1")
-                and str(column.get("is_generated", "NEVER")).upper() == "NEVER"
-                and not is_sequence_backed(column)
-            )
+            engine = self.selected_engine_id()
+            dialect = get_dialect(engine) if engine else None
+            if str(column.get("is_generated", "NEVER")).upper() not in ("NEVER", "NO", "FALSE", "0", ""):
+                return False
+            identity = str(column.get("is_identity", "NO")).upper() in ("YES", "TRUE", "1")
+            sequence = is_sequence_backed(column, dialect)
+            if self.operation_combo.currentText() == "UPSERT" and column["column_name"] in target.key_columns:
+                return not identity or engine in ("sqlite", "mysql", "mariadb")
+            return not identity and not sequence
 
         all_columns = self.target_columns.get(target.target_key, [])
         for column in all_columns:
@@ -889,6 +1017,20 @@ class QueryBuilderTab(QWidget):
             if existing_header not in headers:
                 target.column_map[db_name] = matching_headers[0]
 
+    def suggest_key_mapping(self, target, headers):
+        columns = self.target_columns.get(target.target_key, [])
+        key_names = set(target.key_columns) or {column["column_name"] for column in columns if column.get("is_primary_key")}
+        by_header = {}
+        for header in headers:
+            by_header.setdefault(self._normalized_column_name(header), []).append(header)
+        for column in columns:
+            name = column["column_name"]
+            if name not in key_names or target.column_map.get(name) in headers:
+                continue
+            matches = by_header.get(self._normalized_column_name(name), [])
+            if len(matches) == 1:
+                target.column_map[name] = matches[0]
+
     def on_operation_changed(self, operation):
         for target in self.mapping.get_targets():
             self.mapping.set_insert_mapping_mode(target.target_key, operation == "INSERT")
@@ -899,7 +1041,7 @@ class QueryBuilderTab(QWidget):
             return
         for target in self.mapping.get_targets():
             if target.worksheet and target.worksheet in self.get_available_sheets():
-                headers = self.excel.get_sheet_data(target.worksheet)["headers"]
+                headers = self._headers_for_sheet(target.worksheet)
                 self.auto_map_insert_columns(target, headers)
         self.refresh_targets()
         self.refresh_mapping_editor()
@@ -927,7 +1069,7 @@ class QueryBuilderTab(QWidget):
         if self.operation_combo.currentText() == "INSERT":
             for target in self.mapping.get_targets():
                 if target.worksheet and target.worksheet in self.get_available_sheets():
-                    self.auto_map_insert_columns(target, self.excel.get_sheet_data(target.worksheet)["headers"])
+                    self.auto_map_insert_columns(target, self._headers_for_sheet(target.worksheet))
         self.refresh_targets()
         self.refresh_mapping_editor()
 
@@ -962,8 +1104,7 @@ class QueryBuilderTab(QWidget):
             self._loading_mapping_editor = False
             return
         try:
-            data = self.excel.get_sheet_data(worksheet)
-            headers = data["headers"]
+            headers = self._headers_for_sheet(worksheet)
             db_columns = self.target_columns[self.current_target_key]
             self.column_mapping_table.setRowCount(len(db_columns))
             if self.operation_combo.currentText() == "INSERT":
@@ -977,13 +1118,14 @@ class QueryBuilderTab(QWidget):
                     str(column.get("is_identity", "NO")).upper() in ("YES", "TRUE", "1")
                     or str(column.get("is_generated", "NEVER")).upper() != "NEVER"
                 )
-                sequence_backed = is_sequence_backed(column)
+                engine = self.selected_engine_id()
+                sequence_backed = is_sequence_backed(column, get_dialect(engine) if engine else None)
                 if generated:
                     type_item.setToolTip("Generated by PostgreSQL; INSERT mapping is disabled.")
                 elif sequence_backed:
                     type_item.setToolTip("Sequence default detected; the generated SQL will use this default.")
                 self.column_mapping_table.setItem(row, 1, type_item)
-                key_item = QTableWidgetItem("PK" if column["is_primary_key"] else "")
+                key_item = QTableWidgetItem("PK" if column.get("is_primary_key") else "")
                 key_item.setFlags(key_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 key_item.setCheckState(Qt.CheckState.Checked if db_col in target.key_columns else Qt.CheckState.Unchecked)
                 key_item.setData(Qt.ItemDataRole.UserRole, db_col)
@@ -1047,6 +1189,15 @@ class QueryBuilderTab(QWidget):
                 expression.setEnabled(selected_source == "EXPRESSION")
                 if self.operation_combo.currentText() == "INSERT" and (generated or sequence_backed):
                     expression.setEnabled(False)
+                transform = SearchableComboBox()
+                for label, value in (("None", "none"), ("Trim", "trim"), ("Uppercase", "upper"), ("Lowercase", "lower"), ("Date (ISO)", "date"), ("Number", "number"), ("Blank to NULL", "blank_to_null")):
+                    transform.addItem(label, value)
+                selected_transform = (target.transformations or {}).get(db_col, "none")
+                index = transform.findData(selected_transform)
+                if index >= 0:
+                    transform.setCurrentIndex(index)
+                transform.currentIndexChanged.connect(lambda _index, key=db_col, target_key=self.current_target_key, combo=transform: self.set_transformation(target_key, key, combo.currentData()))
+                self.column_mapping_table.setCellWidget(row, 7, transform)
             self._loading_mapping_editor = False
             self.update_mapping_status()
             if stale:
@@ -1110,6 +1261,16 @@ class QueryBuilderTab(QWidget):
         self.mapping.get_target(target_key).sql_expressions[db_col] = expression
         self.update_preview()
 
+    def set_transformation(self, target_key, db_col, transformation):
+        if self._loading_mapping_editor:
+            return
+        target = self.mapping.get_target(target_key)
+        if transformation in (None, "", "none"):
+            target.transformations.pop(db_col, None)
+        else:
+            target.transformations[db_col] = transformation
+        self.update_preview()
+
     def update_mapping_status(self, *args):
         if not self.current_target_key:
             self.mapping_status.setText("No mapping configured.")
@@ -1121,7 +1282,7 @@ class QueryBuilderTab(QWidget):
             )
             return
         try:
-            headers = self.excel.preview_sheet(target.worksheet, max_rows=1)["headers"]
+            headers = self._headers_for_sheet(target.worksheet)
             result = self.mapping.validate_mapping(self.current_target_key, headers)
             mapped_keys = [
                 key for key in target.key_columns
@@ -1165,9 +1326,25 @@ class QueryBuilderTab(QWidget):
                 f"| SET columns={', '.join(set_columns) or 'None'}"
             )
         if self.current_target_key:
-            rows = self.get_all_source_rows()
-            lines.append(f"Source row count: {len(rows)}")
+            target = self.mapping.get_target(self.current_target_key)
+            if target.worksheet:
+                count = self._cached_row_count(target.worksheet)
+                lines.append(f"Source row count: {count if count is not None else 'available after generation'}")
         self.preview_text.setPlainText("\n".join(lines))
+
+    def _constraints_for_target(self, target):
+        if target.target_key not in self.target_constraints:
+            if self._has_live_db():
+                try:
+                    constraints = self.db.get_unique_constraints(target.schema, target.table)
+                    known = True
+                except Exception:
+                    constraints, known = [], False
+            else:
+                constraints = self.schema_catalog.get_unique_constraints(target.schema, target.table)
+                known = self.schema_catalog.constraints_known(target.schema, target.table)
+            self.target_constraints[target.target_key] = (constraints, known)
+        return self.target_constraints[target.target_key]
 
     def _to_query_target(self, target):
         try:
@@ -1176,6 +1353,7 @@ class QueryBuilderTab(QWidget):
             raise ValueError(
                 f"Database column metadata is not loaded for {target.target_key}."
             ) from exc
+        constraints, known = self._constraints_for_target(target)
         return QueryTarget(
             schema=target.schema,
             table=target.table,
@@ -1187,9 +1365,17 @@ class QueryBuilderTab(QWidget):
             sql_expressions=target.sql_expressions,
             insert_mode="SELECT" if self.insert_mode_combo.currentText() == "INSERT INTO SELECT" else "VALUES",
             insert_select_sql=self.insert_select_editor.toPlainText(),
+            unique_constraints=constraints,
+            constraint_metadata_known=known,
+            transformations=target.transformations,
         )
 
     def generate_sql(self):
+        if self._generation_thread is not None:
+            if self._generation_worker:
+                self._generation_worker.cancel()
+            self.generate_btn.setText("Cancelling...")
+            return
         engine_id = self.selected_engine_id()
         if not engine_id:
             QMessageBox.warning(self, "Database engine required", "Select a target database engine first.")
@@ -1206,114 +1392,98 @@ class QueryBuilderTab(QWidget):
         dialect = get_dialect(engine_id)
         operation = self.operation_combo.currentText()
         target_env = self.env_combo.currentText()
-        expected_rows = self.expected_rows_spin.value() or None
-        validator = QueryValidator(dialect=dialect)
-        generator = SqlGenerator(dialect=dialect)
-        individual_parts = []
-        bulk_parts = []
-        all_errors = []
-        all_warnings = []
-        cell_problem_lines = []
-        cell_problem_total = 0
-        total_rows = 0
-        risk = "LOW"
-        for target in self.mapping.get_targets():
-            if not target.worksheet:
-                all_errors.append(f"{target.target_key}: No worksheet selected.")
-                continue
+        inputs = []
+        excel_service = self.excel
+        for mapping in self.mapping.get_targets():
+            if not mapping.worksheet:
+                QMessageBox.warning(self, "Worksheet required", f"Select a worksheet for {mapping.target_key}.")
+                return
             try:
-                query_target = self._to_query_target(target)
-                data = self.excel.get_sheet_data(target.worksheet)
-                rows = data["rows"]
-                if data["formula_warnings"]:
-                    examples = "; ".join(data["formula_warnings"][:3])
-                    remainder = len(data["formula_warnings"]) - 3
-                    suffix = f"; and {remainder} more" if remainder > 0 else ""
-                    all_errors.append(
-                        f"{target.target_key}: generation blocked because Excel formula results are missing. "
-                        f"Open the workbook in Excel, recalculate it, save it, and reload it. {examples}{suffix}"
-                    )
-                    risk = "HIGH"
-                    continue
-                result = validator.validate(
-                    operation, query_target, rows, query_target.key_columns,
-                    excel_headers=data["headers"],
-                    expected_rows=expected_rows,
-                    target_env=target_env,
-                )
-                all_errors.extend([f"{target.target_key}: {error}" for error in result["errors"]])
-                all_warnings.extend([f"{target.target_key}: {warning}" for warning in result["warnings"]])
-                cell_problem_total += result.get("cell_problem_total", 0)
-                for problem in result.get("cell_problems", []):
-                    cell_problem_lines.append(
-                        f"{target.target_key} | worksheet '{target.worksheet}' data row {problem['row']} | "
-                        f"{problem['column']} (Excel '{problem['header']}'): {problem['value']} - {problem['reason']}"
-                    )
-                if result["risk"] == "HIGH":
-                    risk = "HIGH"
-                elif result["risk"] == "MEDIUM" and risk != "HIGH":
-                    risk = "MEDIUM"
-                if not result["valid"]:
-                    continue
-                individual, bulk = generator.generate(
-                    operation, query_target, rows, query_target.key_columns
-                )
-                total_rows += len(rows)
-                individual_parts.append(f"-- {target.target_key} - {operation}\n{individual}")
-                if bulk:
-                    bulk_parts.append(f"-- {target.target_key} - {operation} (bulk)\n{bulk}")
-                elif operation == "UPDATE":
-                    bulk_parts.append(
-                        f"-- {target.target_key} - {operation} (bulk)\n"
-                        "-- Bulk UPDATE is not generated because a column uses a SQL expression "
-                        "or NULL value source. Use the individual statements."
-                    )
+                target = deepcopy(self._to_query_target(mapping))
+                headers = self._headers_for_sheet(mapping.worksheet)
+                sheet = mapping.worksheet
+                path = getattr(excel_service, "file_path", None)
+                if path and getattr(excel_service, "workbook", None) is not None:
+                    loader = lambda file=path, name=sheet, cancelled=None: ExcelService.read_sheet_file(file, name, cancelled)
+                else:
+                    loader = lambda service=excel_service, name=sheet: service.get_sheet_data(name)
+                inputs.append(GenerationInput(target, [], headers, loader=loader))
             except Exception as exc:
-                all_errors.append(f"{target.target_key}: {exc}")
-                risk = "HIGH"
-        self.risk_label.setText(f"RISK: {risk}")
-        preview_lines = [
-            f"Database Engine: {dialect.display_name}",
-            f"Environment: {target_env} | Operation: {operation}",
-            "Errors:", *all_errors,
-            "Warnings:", *all_warnings,
-        ]
-        if cell_problem_lines:
-            shown = cell_problem_lines[:50]
-            preview_lines.append(f"Value problems ({cell_problem_total} total, showing {len(shown)}):")
-            preview_lines.extend(shown)
-        self.preview_text.setPlainText("\n".join(preview_lines))
-        self._last_diagnostics = self._build_diagnostics(
-            operation, risk, all_errors, all_warnings, cell_problem_lines, cell_problem_total
-        )
-        if all_errors:
+                QMessageBox.warning(self, "Input error", f"{mapping.target_key}: {exc}")
+                return
+        policy = ValidationPolicy(strict=self.strict_checkbox.isChecked(), require_verified=self.require_verified_checkbox.isChecked())
+        options = GenerationOptions(variant=self.export_variant_combo.currentData(), batch_size=self.batch_size_spin.value(),
+                                    transaction=self.transaction_checkbox.isChecked(), separate_verification=self.separate_verification_checkbox.isChecked(),
+                                    check_syntax=self.syntax_checkbox.isChecked())
+        self._generation_targets = [item.target.target_key for item in inputs]
+        self._generation_mapping_snapshot = {item.target.target_key: {"worksheet": item.target.worksheet, "column_map": item.target.column_map,
+                                                                      "key_columns": item.target.key_columns, "value_sources": item.target.value_sources,
+                                                                      "transformations": item.target.transformations} for item in inputs}
+        self._generation_environment = target_env
+        self._pending_fingerprint = self.configuration_fingerprint()
+        self._generation_dialect_name = dialect.display_name
+        self._generation_thread = QThread(self)
+        self._generation_worker = GenerationWorker(GenerationService(dialect), operation, inputs, environment=target_env,
+                                                   expected_rows=self.expected_rows_spin.value() or None, policy=policy, options=options)
+        self._generation_worker.moveToThread(self._generation_thread)
+        self._generation_thread.started.connect(self._generation_worker.run)
+        self._generation_worker.finished.connect(self._on_generation_finished)
+        self._generation_worker.failed.connect(self._on_generation_failed)
+        self._generation_worker.progress.connect(self._on_generation_progress)
+        self._generation_worker.finished.connect(self._generation_thread.quit, Qt.ConnectionType.DirectConnection)
+        self._generation_worker.failed.connect(self._generation_thread.quit, Qt.ConnectionType.DirectConnection)
+        self._generation_thread.finished.connect(self._generation_worker.deleteLater, Qt.ConnectionType.DirectConnection)
+        self._generation_thread.finished.connect(self._generation_thread.deleteLater)
+        self._generation_thread.finished.connect(self._clear_generation_thread)
+        self.generate_btn.setText("Cancel generation")
+        self.generation_progress.setValue(0)
+        self.generation_progress.setVisible(True)
+        self._generation_thread.start()
+
+    def _on_generation_progress(self, done, total):
+        self.generation_progress.setValue(int(done * 100 / max(total, 1)))
+
+    def _clear_generation_thread(self):
+        self._generation_thread = None
+        self._generation_worker = None
+        self.generate_btn.setText("Generate SQL")
+        self.generation_progress.setVisible(False)
+
+    def stop_generation(self):
+        if self._generation_worker:
+            self._generation_worker.cancel()
+        if self._generation_thread:
+            self._generation_thread.wait()
+
+    def _on_generation_failed(self, message):
+        QMessageBox.critical(self, "Generation failed", message)
+
+    def _on_generation_finished(self, report):
+        self._last_report = report
+        self._generation_fingerprint = self._pending_fingerprint
+        self.risk_label.setText(f"RISK: {report.risk}")
+        self.preview_text.setPlainText(f"Database Engine: {self._generation_dialect_name}\nEnvironment: {self._generation_environment} | Operation: {report.operation}\n\n{report.diagnostics()}")
+        self._last_diagnostics = report.diagnostics()
+        self.render_cell_problems()
+        if not report.valid:
             self.individual_output.clear()
             self.bulk_output.clear()
-            self._show_blocked_dialog(all_errors)
-            self.history.add_entry(
-                operation, [t.target_key for t in self.mapping.get_targets()], 0, "blocked", engine_id=engine_id
-            )
+            self.verification_output.clear()
+            if report.cancelled:
+                QMessageBox.information(self, "Generation cancelled", "No SQL was exported.")
+            else:
+                self._show_blocked_dialog(report.errors)
+                self.history.add_entry(report.operation, self._generation_targets, 0, "blocked", engine_id=report.engine_id)
             return
-        header = (
-            f"-- Generated by DB Bulk SQL Studio V2.0 ({dialect.display_name})\n"
-            "-- IMPORTANT: This application did not execute this SQL.\n\n"
-        )
-        individual_text = header + "\n\n".join(individual_parts)
-        bulk_text = header + "\n\n".join(bulk_parts)
-        self.individual_output.setPlainText(individual_text)
-        self.bulk_output.setPlainText(bulk_text)
+        self.individual_output.setPlainText(report.individual_sql)
+        self.bulk_output.setPlainText(report.bulk_sql)
+        self.verification_output.setPlainText(report.verification_sql)
         self.workspace_tabs.setCurrentIndex(1)
         self.update_prompt_preview()
-        row_count = total_rows
-        self.history.add_entry(
-            operation,
-            [t.target_key for t in self.mapping.get_targets()],
-            row_count,
-            "generated",
-            sql_text=individual_text + "\n\n" + bulk_text,
-            engine_id=engine_id,
-        )
-        QMessageBox.information(self, "SQL generated", f"Engine: {dialect.display_name}\nRisk: {risk}\nWarnings: {len(all_warnings)}")
+        self.history.add_entry(report.operation, self._generation_targets, report.row_count, "generated",
+                               sql_text=report.individual_sql + "\n\n" + report.bulk_sql, engine_id=report.engine_id,
+                               mapping_snapshot=self._generation_mapping_snapshot)
+        QMessageBox.information(self, "SQL generated", f"Engine: {self._generation_dialect_name}\nRisk: {report.risk}\nWarnings: {len(report.warnings)}")
 
     @staticmethod
     def _build_diagnostics(operation, risk, errors, warnings, cell_problem_lines, cell_problem_total):
@@ -1340,6 +1510,41 @@ class QueryBuilderTab(QWidget):
         box.setDetailedText("\n".join(errors))
         box.exec()
 
+    def render_cell_problems(self, *_args):
+        if not hasattr(self, "diagnostics_table"):
+            return
+        problems = self._last_report.cell_problems if self._last_report else []
+        needle = self.diagnostics_filter.text().strip().casefold()
+        filtered = [item for item in problems if not needle or needle in " ".join(str(item.get(key, "")) for key in ("target", "worksheet", "column", "header", "reason")).casefold()]
+        self.diagnostics_table.setRowCount(len(filtered))
+        for row, item in enumerate(filtered):
+            values = [item.get("target", ""), item.get("worksheet", ""), str(item.get("row", "")), item.get("column", ""), item.get("reason", ""), item.get("value", "") if self.diagnostics_show_values.isChecked() else ""]
+            for column, value in enumerate(values):
+                self.diagnostics_table.setItem(row, column, QTableWidgetItem(str(value)))
+
+    def export_issues(self):
+        if not self._last_report or not self._last_report.cell_problems:
+            QMessageBox.information(self, "No issues", "Generate SQL with cell validation issues first.")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export validation issues", str(self._last_export_dir), "CSV files (*.csv)")
+        if not path:
+            return
+        import csv
+        try:
+            with Path(path).open("w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=["target", "worksheet", "row", "column", "header", "reason", "value"])
+                writer.writeheader()
+                for item in self._last_report.cell_problems:
+                    record = {key: item.get(key, "") for key in writer.fieldnames}
+                    if not self.diagnostics_show_values.isChecked():
+                        record["value"] = ""
+                    writer.writerow(record)
+        except OSError as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+            return
+        self._last_export_dir = Path(path).parent
+        QMessageBox.information(self, "Issues exported", path)
+
     def copy_diagnostics(self):
         if not self._last_diagnostics:
             QMessageBox.information(self, "No diagnostics", "Generate SQL first.")
@@ -1347,13 +1552,48 @@ class QueryBuilderTab(QWidget):
         from PySide6.QtWidgets import QApplication
         QApplication.clipboard().setText(self._last_diagnostics)
 
+    def find_in_output(self):
+        from PySide6.QtGui import QTextCursor
+        text = self.output_search.text()
+        editor = self.output_tabs.currentWidget()
+        if not text or not isinstance(editor, QTextEdit):
+            return
+        if not editor.find(text):
+            cursor = editor.textCursor()
+            cursor.movePosition(QTextCursor.MoveOperation.Start)
+            editor.setTextCursor(cursor)
+            editor.find(text)
+
     def copy_output(self, widget):
         from PySide6.QtWidgets import QApplication
         QApplication.clipboard().setText(widget.toPlainText())
 
+    def configuration_fingerprint(self):
+        import json
+        from pathlib import Path
+        data = [self.selected_engine_id(), self.operation_combo.currentText(), self.env_combo.currentText(), self.expected_rows_spin.value(),
+                self.strict_checkbox.isChecked(), self.require_verified_checkbox.isChecked(), self.batch_size_spin.value(), self.separate_verification_checkbox.isChecked(), self.syntax_checkbox.isChecked(),
+                self.export_variant_combo.currentData(), self.transaction_checkbox.isChecked(), self.insert_mode_combo.currentText(), self.insert_select_editor.toPlainText()]
+        for item in self.mapping.get_targets():
+            data.append([item.target_key, item.worksheet, sorted(item.column_map.items()), list(item.key_columns), sorted(item.value_sources.items()), sorted(item.sql_expressions.items()), sorted(item.transformations.items()), self.target_columns.get(item.target_key, []), self.target_constraints.get(item.target_key)])
+        if hasattr(self.excel, "input_fingerprint"):
+            data.append(self.excel.input_fingerprint())
+        else:
+            path = getattr(self.excel, "file_path", None)
+            if path:
+                try:
+                    stat = Path(path).stat()
+                    data.append([str(path), stat.st_mtime_ns, stat.st_size])
+                except OSError:
+                    data.append([str(path), None])
+        return json.dumps(data, sort_keys=True, default=str)
+
     def export_sql(self):
         if not self.individual_output.toPlainText() and not self.bulk_output.toPlainText():
             QMessageBox.warning(self, "Nothing to export", "Generate SQL first.")
+            return
+        if self._generation_fingerprint and self._generation_fingerprint != self.configuration_fingerprint():
+            QMessageBox.warning(self, "Configuration changed", "The mapping, input, or safety settings changed after generation. Generate SQL again before exporting.")
             return
         review = QMessageBox.question(
             self,
@@ -1370,15 +1610,62 @@ class QueryBuilderTab(QWidget):
         self._last_export_dir = Path(path).parent
         engine_id = self.selected_engine_id()
         engine_name = get_dialect(engine_id).display_name if engine_id else ""
-        ExportService.export_sql(
-            path,
-            self.operation_combo.currentText(),
-            [t.target_key for t in self.mapping.get_targets()],
-            self.individual_output.toPlainText(),
-            self.bulk_output.toPlainText(),
-            engine_name=engine_name,
-        )
+        try:
+            ExportService.export_sql(
+                path,
+                self.operation_combo.currentText(),
+                [t.target_key for t in self.mapping.get_targets()],
+                self.individual_output.toPlainText(),
+                self.bulk_output.toPlainText(),
+                engine_name=engine_name,
+                engine_id=engine_id,
+                variant=self.export_variant_combo.currentData(),
+                transaction=self.transaction_checkbox.isChecked(),
+            )
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+            return
         QMessageBox.information(self, "Export complete", path)
+
+    def export_rollback(self):
+        if not self._last_report or not self._last_report.valid:
+            QMessageBox.information(self, "No rollback guidance", "Generate valid SQL first.")
+            return
+        if self._generation_fingerprint and self._generation_fingerprint != self.configuration_fingerprint():
+            QMessageBox.warning(self, "Configuration changed", "Generate SQL again before exporting rollback guidance.")
+            return
+        if self._last_report.operation not in ("INSERT", "UPDATE", "DELETE", "UPSERT"):
+            QMessageBox.information(self, "No rollback required", "SELECT does not modify data.")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export rollback guidance", str(self._last_export_dir), "SQL files (*.sql)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(ExportService.rollback_plan(self._last_report.operation, self._generation_targets, self._last_report.engine_id, row_count=self._last_report.row_count), encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+            return
+        self._last_export_dir = Path(path).parent
+        QMessageBox.information(self, "Rollback guidance exported", path)
+
+    def export_verification(self):
+        if self._generation_fingerprint and self._generation_fingerprint != self.configuration_fingerprint():
+            QMessageBox.warning(self, "Configuration changed", "Generate SQL again before exporting verification statements.")
+            return
+        sql = self.verification_output.toPlainText()
+        if not sql:
+            QMessageBox.information(self, "No verification SQL", "Enable 'Separate verification SELECTs' and generate UPDATE or DELETE SQL first.")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export verification SELECTs", str(self._last_export_dir), "SQL files (*.sql)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(sql, encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.warning(self, "Export failed", str(exc))
+            return
+        self._last_export_dir = Path(path).parent
+        QMessageBox.information(self, "Verification exported", path)
 
     def open_output_folder(self):
         folder = self._last_export_dir
@@ -1402,9 +1689,10 @@ class QueryBuilderTab(QWidget):
         if getattr(self.excel, "is_loaded", False) or getattr(self.excel, "workbook", None) is not None:
             for sheet in self.get_available_sheets()[:3]:
                 try:
-                    data = self.excel.get_sheet_data(sheet)
+                    headers = self._headers_for_sheet(sheet)
+                    count = self._cached_row_count(sheet)
                     spreadsheet_lines.append(
-                        f"- Worksheet '{sheet}': {len(data['rows'])} rows, headers: {', '.join(data['headers'])}"
+                        f"- Worksheet '{sheet}': {str(count) + ' rows' if count is not None else 'row count not loaded'}, headers: {', '.join(headers)}"
                     )
                 except Exception:
                     pass

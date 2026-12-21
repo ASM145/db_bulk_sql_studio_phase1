@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "db-bulk-sql-studio"
+version = "2.0.0"
+description = "Generate and validate dialect-aware bulk SQL from spreadsheet data without executing it."
+readme = "README.md"
+requires-python = ">=3.10"
+dynamic = ["dependencies"]
+
+[project.scripts]
+db-bulk-sql-studio = "main:main"
+db-bulk-sql = "app.cli:main"
+
+[tool.setuptools]
+py-modules = ["main"]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.setuptools.package-data]
+"app.ui" = ["icons/*.svg"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}

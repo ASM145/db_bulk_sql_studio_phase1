@@ -1,10 +1,12 @@
 import sys
-from PySide6.QtGui import QFont
-from PySide6.QtWidgets import QApplication
-from app.main_window import MainWindow
-from app.ui.theme import build_global_stylesheet
+
 
 def main():
+    from PySide6.QtGui import QFont
+    from PySide6.QtWidgets import QApplication
+    from app.main_window import MainWindow
+    from app.ui.theme import build_global_stylesheet
+
     app = QApplication(sys.argv)
     app.setApplicationName("DB Bulk SQL Studio")
     app.setOrganizationName("Local")
@@ -15,4 +17,7 @@ def main():
     sys.exit(app.exec())
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        from app.cli import main as cli_main
+        raise SystemExit(cli_main())
     main()

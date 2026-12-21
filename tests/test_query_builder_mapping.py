@@ -7,6 +7,10 @@ from PySide6.QtWidgets import QApplication
 
 from app.query_builder_tab import QueryBuilderTab
 from app.query.sql_generator import SqlGenerator
+from app.excel_service import ExcelService
+from app.query.generation_service import GenerationInput, GenerationService
+from app.query.query_models import QueryTarget
+from app.ui.workers import GenerationWorker
 
 
 class FakeExcelService:
@@ -30,6 +34,26 @@ class QueryBuilderMappingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_clipboard_changes_invalidate_export_fingerprint(self):
+        excel = ExcelService()
+        excel.load_delimited_text("ID\tName\n1\tA", sheet_name="Clipboard")
+        tab = QueryBuilderTab(object(), excel)
+        before = tab.configuration_fingerprint()
+        excel.load_delimited_text("ID\tName\n1\tB", sheet_name="Clipboard")
+        self.assertNotEqual(before, tab.configuration_fingerprint())
+        tab.close()
+
+    def test_generation_worker_emits_cancelled_report(self):
+        from app.query.options import GenerationOptions, ValidationPolicy
+        target = QueryTarget("public", "items", [], worksheet="Data")
+        worker = GenerationWorker(GenerationService("postgresql"), "UPDATE", [GenerationInput(target, [])], environment="DEV", expected_rows=None, policy=ValidationPolicy(), options=GenerationOptions())
+        results = []
+        worker.finished.connect(results.append)
+        worker.cancel()
+        worker.run()
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0].cancelled)
 
     def test_selecting_target_defaults_worksheet_and_loads_headers(self):
         tab = QueryBuilderTab(object(), FakeExcelService())
