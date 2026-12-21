@@ -222,8 +222,9 @@ class HistoryAndMetadataTests(unittest.TestCase):
     def test_sqlite_metadata_is_read_only_and_includes_constraints(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "test.db"
-            with sqlite3.connect(path) as connection:
+            with contextlib.closing(sqlite3.connect(path)) as connection:
                 connection.executescript("CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL, parent_id INTEGER REFERENCES parent(id), UNIQUE(name));")
+                connection.commit()
             service = MetadataService()
             try:
                 info = service.connect(ConnectionSettings("", 0, str(path), "", "", engine_id="sqlite"))
