@@ -9,6 +9,8 @@ from app.dialects import DatabaseDialect, PostgreSQLDialect, get_dialect
 from app.query.sql_generator import (
     is_null_value, validate_sql_expression,
 )
+from app.query.options import ValidationPolicy
+from app.query.transformations import transform_rows
 
 # Value-vs-column-type findings are warnings by default so existing workflows are
 # not blocked. Set to True to turn them into blocking errors.
@@ -170,16 +172,31 @@ class QueryValidator:
         excel_headers=None,
         expected_rows: int | None = None,
         target_env: str = "DEV",
+        policy: ValidationPolicy | None = None,
     ):
         operation = operation.upper()
+        key_columns = key_columns or []
+        policy = policy or ValidationPolicy()
+        strict = policy.is_strict(target_env)
+        select_insert = operation == "INSERT" and getattr(target, "insert_mode", "VALUES") == "SELECT"
         errors = []
         warnings = []
+        if not select_insert:
+            try:
+                excel_rows = transform_rows(target, excel_rows)
+            except ValueError as exc:
+                errors.append(str(exc))
         column_by_name = {c["column_name"]: c for c in target.columns}
 
         if not target.worksheet:
             errors.append("No worksheet selected.")
-        if not excel_rows:
+        if not excel_rows and not select_insert:
             errors.append("Worksheet has no data rows.")
+        if select_insert:
+            try:
+                validate_sql_expression(getattr(target, "insert_select_sql", ""), self.dialect, allow_select=True)
+            except ValueError as exc:
+                errors.append(f"Invalid INSERT INTO SELECT: {exc}")
 
         if operation == "UPSERT" and not self.dialect.capabilities.supports_upsert:
             errors.append(
@@ -189,9 +206,8 @@ class QueryValidator:
 
         has_unverified = any(not c.get("is_verified", True) for c in target.columns)
         if has_unverified:
-            warnings.append(
-                f"Target uses unverified/manual or file-imported {self.dialect.display_name} metadata; verify column names and types before running."
-            )
+            message = f"Target uses unverified/manual or file-imported {self.dialect.display_name} metadata; verify column names and types before running."
+            (errors if policy.require_verified else warnings).append(message)
 
         for db_col, excel_col in target.column_map.items():
             if db_col not in column_by_name:
@@ -205,7 +221,7 @@ class QueryValidator:
         for db_col, source in (getattr(target, "value_sources", {}) or {}).items():
             if source == "EXPRESSION":
                 try:
-                    validate_sql_expression((target.sql_expressions or {}).get(db_col, ""))
+                    validate_sql_expression((target.sql_expressions or {}).get(db_col, ""), self.dialect)
                     warnings.append(
                         f"{db_col} uses user-provided SQL. Review the generated expression before export; it is never executed here."
                     )
@@ -236,6 +252,8 @@ class QueryValidator:
                 warnings.append("Target environment is PROD: double-check WHERE keys and expected affected row count.")
 
         uses_source_keys = operation in ("UPDATE", "SELECT", "DELETE", "UPSERT")
+        if len(set(key_columns)) != len(key_columns):
+            errors.append("Key columns must not be repeated.")
         if uses_source_keys:
             if not key_columns:
                 errors.append(f"{operation} requires at least one key column.")
@@ -278,7 +296,37 @@ class QueryValidator:
             if incomplete_key_rows > 5:
                 errors.append(f"{incomplete_key_rows - 5} additional row(s) have missing WHERE key values.")
 
-        if operation in ("INSERT", "UPSERT"):
+        if operation in ("UPSERT", "UPDATE", "DELETE") and key_columns:
+            known_constraints = [set(group) for group in (getattr(target, "unique_constraints", None) or []) if group]
+            primary = {c["column_name"] for c in target.columns if c.get("is_primary_key")}
+            if primary:
+                known_constraints.append(primary)
+            for column in target.columns:
+                if column.get("is_unique") and not column.get("unique_constraint"):
+                    known_constraints.append({column["column_name"]})
+            grouped = {}
+            for column in target.columns:
+                name = column.get("unique_constraint")
+                if name:
+                    grouped.setdefault(name, set()).add(column["column_name"])
+            known_constraints.extend(grouped.values())
+            known = bool(known_constraints) or getattr(target, "constraint_metadata_known", None) is True
+            selected = set(key_columns)
+            if operation in ("UPDATE", "DELETE") and getattr(target, "constraint_metadata_known", None) is True and selected not in known_constraints:
+                message = f"WHERE keys ({', '.join(key_columns)}) do not match a known primary/unique key; writes may affect more than one row per source key."
+                (errors if strict else warnings).append(message)
+        if operation == "UPSERT" and key_columns:
+            if not known:
+                message = "UPSERT conflict keys could not be verified: primary/unique constraint metadata is unavailable."
+                (errors if strict else warnings).append(message)
+            elif selected not in known_constraints:
+                message = f"UPSERT conflict keys ({', '.join(key_columns)}) do not match a known primary/unique key."
+                if self.dialect.engine_id in ("postgresql", "sqlite"):
+                    errors.append(message)
+                else:
+                    (errors if strict else warnings).append(message)
+
+        if operation in ("INSERT", "UPSERT") and not select_insert:
             for column in target.columns:
                 db_col = column["column_name"]
                 if (
@@ -295,13 +343,17 @@ class QueryValidator:
                         if any(_is_null_or_blank(row.get(excel_col)) for row in excel_rows):
                             errors.append(f"Required NOT NULL column '{db_col}' has missing values.")
 
-        if expected_rows is not None and expected_rows > 0 and len(excel_rows) != expected_rows:
-            warnings.append(
-                f"Expected affected rows ({expected_rows}) does not match worksheet row count ({len(excel_rows)})."
-            )
+        if expected_rows is not None and expected_rows > 0:
+            if select_insert:
+                warnings.append(f"Expected affected rows ({expected_rows}) cannot be verified locally for INSERT INTO SELECT; verify the source query before running.")
+            elif len(excel_rows) != expected_rows:
+                message = f"Expected affected rows ({expected_rows}) does not match worksheet row count ({len(excel_rows)})."
+                warnings.append(message)
+                if strict:
+                    errors.append("Strict validation: expected row count mismatch.")
 
         # Value-vs-type checks on the Excel-sourced cells that will be written.
-        cell_problems, cell_problem_total = self._check_cells(
+        cell_problems, cell_problem_total = ([], 0) if select_insert else self._check_cells(
             operation, target, excel_rows, key_columns, column_by_name, self.dialect
         )
         if cell_problem_total:
@@ -309,7 +361,7 @@ class QueryValidator:
                 f"{cell_problem_total} cell value(s) may not fit their {self.dialect.display_name} column types. "
                 "See the listed rows below."
             )
-            (errors if TYPE_CHECK_BLOCKS else warnings).append(summary)
+            (errors if TYPE_CHECK_BLOCKS or strict else warnings).append(summary)
 
         if len(excel_rows) >= 10000:
             warnings.append("Large worksheet: 10,000 or more data rows.")

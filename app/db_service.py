@@ -13,6 +13,7 @@ class ConnectionSettings:
     password: str
     sslmode: str = "prefer"
     connect_timeout: int = 8
+    engine_id: str = "postgresql"
 
 
 class DatabaseService:

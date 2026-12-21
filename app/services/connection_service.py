@@ -5,7 +5,7 @@ from pathlib import Path
 class ConnectionPreferences:
     """Persist non-secret PostgreSQL connection fields only."""
 
-    FIELDS = ("host", "port", "dbname", "user", "sslmode", "connect_timeout")
+    FIELDS = ("engine_id", "host", "port", "dbname", "user", "sslmode", "connect_timeout")
 
     def __init__(self, directory=None):
         self.path = Path(directory or (Path.home() / ".db_bulk_sql_studio")) / "connection.json"

@@ -1,7 +1,9 @@
 
 import csv
+import hashlib
 import io
 from collections import OrderedDict
+from concurrent.futures import CancelledError
 from pathlib import Path
 from itertools import zip_longest
 from openpyxl import load_workbook
@@ -14,11 +16,12 @@ class ExcelService:
         self.workbook = None
         self.formula_workbook = None
         self._virtual_sheets: dict[str, dict] = {}
+        self._virtual_fingerprint = None
         # sheet name -> (file mtime, data). Callers must treat returned data as read-only.
         self._sheet_cache = OrderedDict()
         self._sheet_cache_limit = 2
 
-    def open_file(self, file_path):
+    def open_file(self, file_path, encoding="utf-8-sig", delimiter=None):
 
         path = Path(file_path)
 
@@ -26,8 +29,15 @@ class ExcelService:
             raise FileNotFoundError("Excel file does not exist.")
 
         if path.suffix.lower() in (".tsv", ".csv"):
-            delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
-            text = path.read_text(encoding="utf-8-sig")
+            text = path.read_text(encoding=encoding)
+            if delimiter is None:
+                if path.suffix.lower() == ".tsv":
+                    delimiter = "\t"
+                else:
+                    try:
+                        delimiter = csv.Sniffer().sniff(text[:65536], delimiters=",;\t|").delimiter
+                    except csv.Error:
+                        delimiter = ","
             self.load_delimited_text(text, sheet_name=path.stem, delimiter=delimiter, source_path=path)
             return self.get_sheet_names()
 
@@ -61,6 +71,7 @@ class ExcelService:
         if not text or not text.strip():
             raise ValueError("Input text is empty.")
         self.close()
+        self._virtual_fingerprint = hashlib.sha256(text.encode("utf-8")).hexdigest()
         lines = text.splitlines()
         if delimiter is None:
             delimiter = "\t" if "\t" in lines[0] else ","
@@ -83,6 +94,15 @@ class ExcelService:
     def is_loaded(self) -> bool:
         return self.workbook is not None or bool(self._virtual_sheets)
 
+    def input_fingerprint(self):
+        if self.file_path:
+            try:
+                stat = self.file_path.stat()
+                return [str(self.file_path), stat.st_mtime_ns, stat.st_size, self._virtual_fingerprint]
+            except OSError:
+                return [str(self.file_path), None, None, self._virtual_fingerprint]
+        return ["clipboard", self._virtual_fingerprint]
+
     def get_sheet_names(self):
 
         if self._virtual_sheets:
@@ -92,6 +112,22 @@ class ExcelService:
             raise RuntimeError("Open an Excel file first.")
 
         return self.workbook.sheetnames
+
+    def get_headers(self, sheet_name):
+        if self._virtual_sheets:
+            if sheet_name not in self._virtual_sheets:
+                raise ValueError("Worksheet does not exist.")
+            return list(self._virtual_sheets[sheet_name]["headers"])
+        if self.workbook is None or sheet_name not in self.workbook.sheetnames:
+            raise ValueError("Worksheet does not exist.")
+        cached = self._sheet_cache.get(sheet_name)
+        if cached:
+            return list(cached[1]["headers"])
+        worksheet = self.workbook[sheet_name]
+        for row in worksheet.iter_rows(values_only=True):
+            if row and any(value is not None and str(value).strip() for value in row):
+                return self._make_unique_headers(row)
+        return []
 
     @staticmethod
     def _make_unique_headers(raw_headers):
@@ -128,6 +164,7 @@ class ExcelService:
             rows = [[r.get(h) for h in headers] for r in data["rows"][:max_rows]]
             return {
                 "sheet_name": sheet_name,
+                "limit": max_rows,
                 "headers": headers,
                 "rows": rows,
                 "total_data_rows": len(data["rows"]),
@@ -161,6 +198,7 @@ class ExcelService:
         if header_row is None:
             return {
                 "sheet_name": sheet_name,
+                "limit": max_rows,
                 "headers": [],
                 "rows": [],
                 "total_data_rows": 0,
@@ -195,6 +233,7 @@ class ExcelService:
 
         return {
             "sheet_name": sheet_name,
+            "limit": max_rows,
             "headers": headers,
             "rows": preview_rows,
             "total_data_rows": total_data_rows,
@@ -202,8 +241,28 @@ class ExcelService:
             "formula_warnings": formula_warnings
         }
 
-    def get_sheet_data(self, sheet_name):
+    @staticmethod
+    def preview_sheet_file(path, sheet_name, limit):
+        service = ExcelService()
+        try:
+            service.open_file(path)
+            return service.preview_sheet(sheet_name, limit)
+        finally:
+            service.close()
+
+    @staticmethod
+    def read_sheet_file(path, sheet_name, cancelled=None):
+        service = ExcelService()
+        try:
+            service.open_file(path)
+            return service.get_sheet_data(sheet_name, cancelled=cancelled)
+        finally:
+            service.close()
+
+    def get_sheet_data(self, sheet_name, cancelled=None):
         """Return parsed sheet data, reusing a small cache until the file changes."""
+        if cancelled and cancelled():
+            raise CancelledError()
         if self._virtual_sheets:
             if sheet_name not in self._virtual_sheets:
                 raise ValueError("Worksheet does not exist.")
@@ -218,13 +277,13 @@ class ExcelService:
         if cached is not None and cached[0] == stamp:
             self._sheet_cache.move_to_end(sheet_name)
             return cached[1]
-        data = self._read_sheet_data(sheet_name)
+        data = self._read_sheet_data(sheet_name, cancelled) if cancelled else self._read_sheet_data(sheet_name)
         self._sheet_cache[sheet_name] = (stamp, data)
         while len(self._sheet_cache) > self._sheet_cache_limit:
             self._sheet_cache.popitem(last=False)
         return data
 
-    def _read_sheet_data(self, sheet_name):
+    def _read_sheet_data(self, sheet_name, cancelled=None):
         if self.workbook is None:
             raise RuntimeError("Open an Excel file first.")
         worksheet = self.workbook[sheet_name]
@@ -241,7 +300,9 @@ class ExcelService:
 
         headers = self._make_unique_headers(header_row)
         rows = []
-        for row in iterator:
+        for index, row in enumerate(iterator):
+            if cancelled and index % 1000 == 0 and cancelled():
+                raise CancelledError()
             if not row or all(value is None for value in row):
                 continue
             normalized = list(row[:len(headers)])
@@ -257,6 +318,8 @@ class ExcelService:
             for row_index, (row, cached_row) in enumerate(
                 zip_longest(formula_rows, cached_rows, fillvalue=()), start=1
             ):
+                if cancelled and row_index % 1000 == 0 and cancelled():
+                    raise CancelledError()
                 for column_index, value in enumerate(row, start=1):
                     if isinstance(value, str) and value.startswith("="):
                         cached_value = (
@@ -283,5 +346,6 @@ class ExcelService:
         self.workbook = None
         self.formula_workbook = None
         self._virtual_sheets = {}
+        self._virtual_fingerprint = None
         self.file_path = None
         self._sheet_cache.clear()

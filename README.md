@@ -33,21 +33,25 @@ DB Bulk SQL Studio is a Python and PySide6 desktop application for preparing, va
 
 ## Importing Schema Metadata
 
-- **Live Metadata (PostgreSQL)**: Connect via **Database Explorer** (read-only metadata queries only; passwords are never saved).
-- **Offline Schema Files (All 9 Engines)**: Select the target database engine in **Database Explorer** and click **Import Schema (CSV / XLSX / JSON)**. Imported metadata is associated with the selected engine and marked as unverified file metadata.
+- **Live Metadata**: PostgreSQL, MySQL, MariaDB, Microsoft SQL Server, and SQLite. Select the live engine in **Database Explorer**. SQLite requires an existing file path and opens it read-only. Only fixed metadata queries are exposed; generated SQL is never executed, and passwords are never saved.
+- **Offline Schema Files (All 9 Engines)**: Select the target database engine in **Database Explorer** and click **Import Schema (CSV / XLSX / JSON)**. Imported metadata is associated with the selected engine and marked as unverified file metadata. JSON can include `unique_constraints` and `constraint_metadata_known`; CSV/XLSX support `is_unique`, `unique_constraint`, and `unique_key_position`.
 - **Manual Tables & Columns**: Use **+ Manual Table** and **+ Manual Column** in **Query Builder**.
 
 ## Production Safety
 
-- **Generate-only**: The application never executes generated SQL.
+- **Generate-only**: The application never executes generated SQL. Live adapters only expose fixed metadata queries.
 - **Restrictive WHERE**: `UPDATE` and `DELETE` require mapped key columns; `NULL`/blank or duplicate keys are blocked.
-- **Verification Preview**: `UPDATE` and `DELETE` bulk outputs include a `SELECT` verification preview using the same `WHERE` condition.
-- **Risk Indicator**: `LOW` / `MEDIUM` / `HIGH` risk indicator warns on validation issues, unverified metadata, row-count mismatches, and `PROD` environment targets. It is a warning mechanism, not a guarantee of SQL correctness.
+- **Safe export**: Bulk SQL is active by default. Individual SQL is available separately; the optional `Both` variant comments out the individual alternative so running the file cannot apply it twice. Export is blocked if the mapping, input, or safety settings changed after generation.
+- **Verification Preview**: `UPDATE` and `DELETE` include a `SELECT` verification preview using the same `WHERE` condition. It can be exported separately when desired. Write operations can also export a separate, commented rollback guide; it never invents rollback SQL from unknown prior values.
+- **Validation policies**: Strict mode blocks type and expected-row mismatches; it is enabled automatically for `PROD`. `Require verified schema` can additionally block file/manual metadata. UPSERT conflict keys are checked against available primary/unique metadata; UPDATE/DELETE warns about known nonunique WHERE keys and blocks them in strict mode. INSERT INTO SELECT ignores worksheet rows and reports that expected affected rows cannot be verified locally.
+- **Static SQL checks**: User expressions and generated SQL are parsed locally with SQLGlot. Parser warnings do not block standard mode; strict mode blocks them. Unsupported dialect features can be reviewed manually by disabling the optional generated-SQL check. Db2 uses generic parsing; MariaDB uses MySQL parsing.
+- **Privacy**: The desktop stores activity and mapping metadata, but SQL text (which may contain spreadsheet values) is opt-in under Query History. Existing SQL can be redacted, history can be cleared, and retention is configurable (1–1,000 entries).
+- **Risk Indicator**: `LOW` / `MEDIUM` / `HIGH` is a warning mechanism, not a guarantee of SQL correctness or a replacement for database-side review.
 
 ## Requirements & Running
 
 - Python 3.10+
-- Dependencies in `requirements.txt`: `PySide6>=6.7,<7`, `psycopg[binary]>=3.2,<4`, `openpyxl>=3.1,<4`
+- Dependencies in `requirements.txt`: PySide6, psycopg, openpyxl, SQLGlot, PyMySQL, and pymssql. SQL Server connections require a compatible FreeTDS runtime; the `pymssql` wheel bundles it on supported platforms. SQL Server encryption is configured through the server/driver; the PostgreSQL SSL selector is not applied to SQL Server.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
@@ -60,8 +64,27 @@ Run the automated test suite:
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
+## Advanced Workflow
+
+- **Batching and transactions**: Choose rows per generated batch and optionally wrap write SQL in a dialect-appropriate transaction. Batches are labelled with source row ranges. Validation checks duplicate keys across the entire input before batching.
+- **Background work**: Spreadsheet loading, preview calculation, validation, and SQL generation run off the Qt main thread. Generation shows progress and can be cancelled.
+- **Mapping and diagnostics**: Auto-map unambiguous INSERT headers or suggest matching key headers for other operations. Optional transformations include trim, uppercase/lowercase, ISO dates, numbers, and blank-to-NULL. Filter cell issues and export a CSV report; values are omitted unless explicitly shown.
+- **Templates and history**: Templates retain the ten previous versions, can restore an older version as a new version, and can be exported/imported as portable JSON. History can compare mapping snapshots and, when SQL storage is opted in, compare generated SQL between two runs. Templates may contain user-authored SQL expressions; do not share them if those expressions contain secrets.
+- **Packaging**: `pip install .` installs `db-bulk-sql-studio` (desktop) and `db-bulk-sql` (CLI). CI runs tests on Windows and Linux with coverage.
+
+## Headless CLI
+
+```bash
+python -m app.cli --engine postgresql --schema schema.csv --input data.csv --table public.items --operation UPDATE --key id --output changes.sql
+python -m app.cli --engine postgresql --schema schema.csv --input data.csv --table public.items --operation UPDATE --dry-run --strict
+python -m app.cli --schema schema.csv --input data.csv --template task.json --output changes.sql
+```
+
+Useful options: `--map id=ID`, `--transform name=trim`, `--variant bulk|individual|both`, `--batch-size 500`, `--transaction`, `--verification-output verify.sql`, `--rollback-output rollback.sql`, `--report diagnostics.json`, `--encoding cp1252`, and `--delimiter semicolon`. For `INSERT INTO SELECT` without an input file, provide `--insert-select-sql 'SELECT ... FROM ...'` and repeat `--column name` for each target column; order SELECT expressions to match the target schema column order. The CLI never connects to a database or executes SQL; exit code `2` indicates validation/input errors. JSON diagnostics omit spreadsheet values. Portable templates currently support one target per CLI invocation; select `--table` when a template contains several targets.
+
 ## Known Limitations
 
-- Live metadata discovery over a network connection is currently implemented for PostgreSQL; the other 8 engines use CSV/XLSX/JSON schema import or manual table/column definitions.
+- Live metadata is implemented for PostgreSQL, MySQL, MariaDB, SQL Server, and SQLite. Other engines use CSV/XLSX/JSON schema import or manual table/column definitions. MySQL/MariaDB `prefer` does not force TLS; select `require` or a verification mode when needed.
 - Amazon Redshift single-statement `UPSERT` is intentionally blocked as unsupported (Redshift requires staging-table `MERGE` or `DELETE` + `INSERT`).
 - `RETURNING` / `OUTPUT` clauses are reported via capability flags; `MySQL`, `Oracle`, `Db2`, `Snowflake`, and `Redshift` rely on the generated `SELECT` verification preview.
+- SQLGlot is a static parser, not a database execution engine. It does not replace database-side validation, permissions checks, or rollback planning.
